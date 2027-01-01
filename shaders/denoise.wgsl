@@ -13,10 +13,10 @@
 struct Lights { @location(0) direct: vec4f, @location(1) ambient: vec4f, @location(2) specular: vec4f }
 
 var<private> peak: f32; // brightest neighbour seen by the last clamp_to()
-fn clamp_to(tex: texture_2d<f32>, px: vec2i, v: vec3f, k: f32) -> vec3f {
+fn clamp_to(tex: texture_2d<f32>, size: vec2i, px: vec2i, v: vec3f, k: f32) -> vec3f {
   var m = vec3f(0.0); var m2 = vec3f(0.0); peak = 0.0;
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    let s = textureLoad(tex, clamp(px + vec2i(x, y), vec2i(0), vec2i(textureDimensions(tex)) - 1), 0).rgb;
+    let s = textureLoad(tex, clamp(px + vec2i(x, y), vec2i(0), size - 1), 0).rgb;
     m += s; m2 += s * s;
     if (x != 0 || y != 0) { peak = max(peak, luma(s)); }
   } }
@@ -60,17 +60,17 @@ fn bounce_at(px: vec2i, geo: vec4f) -> vec3f {
   var o: Lights;
   let d = textureLoad(t_direct, px, 0);
   // Every other frame a pixel has no reflection ray of its own and keeps what it had.
-  let half_px = vec2i(px.x / 2, px.y); let own = all(mirror_pixel(half_px) == px);
+  let half_px = vec2i(px.x / 2, px.y); let half_size = vec2i((i32(F.size.x) + 1) / 2, i32(F.size.y)); let own = all(mirror_pixel(half_px) == px);
   let s = textureLoad(t_specular, half_px, 0).rgb;
   let geo = textureLoad(t_geo, px, 0);
   let a = bounce_at(px, geo);
-  let prev = pos.xy + textureLoad(g_velocity, px, 0).rg * F.size - 0.5;
+  let prev = (pos.xy / F.size + textureLoad(g_velocity, px, 0).rg) * F.prev_size - 0.5;
   let base = vec2i(floor(prev)); let f = fract(prev);
   var hd = vec4f(0.0); var ha = vec4f(0.0); var hs = vec4f(0.0); var sum = 0.0;
   if (F.first_frame == 0u && geo.w < 1e5) {
     for (var i = 0; i < 4; i++) {
       let q = base + vec2i(i & 1, i >> 1u);
-      if (any(q < vec2i(0)) || any(q >= vec2i(F.size))) { continue; }
+      if (any(q < vec2i(0)) || any(q >= vec2i(F.prev_size))) { continue; }
       let g = textureLoad(h_geo, q, 0);
       if (abs(g.w - geo.w) > 4.0 + geo.w * 0.06 || dot(g.xyz, geo.xyz) < 0.85) { continue; }
       let w = (select(1.0 - f.x, f.x, (i & 1) == 1)) * (select(1.0 - f.y, f.y, (i >> 1u) == 1)) + 1e-4;
@@ -81,7 +81,7 @@ fn bounce_at(px: vec2i, geo: vec4f) -> vec3f {
     }
   }
   if (sum < 0.01) { // just came into view: nothing to average with but the neighbours
-    let near_d = clamp_share(px, d, 0.4); let near_s = clamp_to(t_specular, half_px, s, 0.2);
+    let near_d = clamp_share(px, d, 0.4); let near_s = clamp_to(t_specular, half_size, half_px, s, 0.2);
     o.direct = near_d; o.ambient = vec4f(a, 1.0); o.specular = vec4f(near_s, 1.0);
     return o;
   }
@@ -89,11 +89,11 @@ fn bounce_at(px: vec2i, geo: vec4f) -> vec3f {
   let n = ha.a + 1.0;
   var spec = vec3f(0.0);
   if (any(hs.rgb + s > vec3f(0.0))) { // most surfaces are dull
-    let old = clamp_to(t_specular, half_px, hs.rgb, 1.0);
+    let old = clamp_to(t_specular, half_size, half_px, hs.rgb, 1.0);
     spec = mix(old, calm(s), select(0.0, 1.0 / clamp(n * 0.5, 1.0, 16.0), own));
   }
   o.direct = mix(clamp_share(px, hd, 1.0), d, 1.0 / min(n, 16.0));
-  o.ambient = vec4f(mix(clamp_to(t_ambient, px / 2, ha.rgb, 1.6), a, 1.0 / min(n, 40.0)), min(n, 64.0));
+  o.ambient = vec4f(mix(clamp_to(t_ambient, vec2i(F.size) / 2, px / 2, ha.rgb, 1.6), a, 1.0 / min(n, 40.0)), min(n, 64.0));
   o.specular = vec4f(spec, 1.0);
   return o;
 }

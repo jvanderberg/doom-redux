@@ -20,7 +20,7 @@ struct Frame {
   grid_size: vec2u, sky_tex: u32, flags: u32,
   sun_dir: vec3f, ambient: f32,
   sun_color: vec3f, exposure: f32,
-  sky_color: vec3f, weapon_scale: f32,
+  sky_color: vec3f, p0: f32,
   hud: vec4f,          // health, armour, ammo (negative: none), keys held
   hud_more: vec4f,     // ammo limit, opacity, seconds since health changed, crosshair spread
   hud_face: vec4f,     // face shown, face before it, seconds since the change, weapon ready + owned * 16
@@ -29,8 +29,12 @@ struct Frame {
   overlay: vec4f,      // x offset, y offset, width, height of the 320x200 canvas in output px
   tint: vec4f,         // full screen colour tint
   effect: vec4f,       // invulnerability, night vision, wipe progress, map dim
-  player_sprite: u32, classic: u32, first_frame: u32, tex_scale: f32,
+  player_sprite: u32, classic: u32, first_frame: u32, p1: u32,
+  // The render targets may be larger than the picture, whose size follows the load.
+  full_size: vec2f, prev_size: vec2f,
 }
+// Where to sample a target for a place given in texels: never beyond the part in use.
+fn within(at: vec2f, used: vec2f, whole: vec2f) -> vec2f { return clamp(at, vec2f(0.5), used - 0.5) / whole; }
 const FLAG_DEBUG_LIGHT = 1u;
 // Owners of lights that belong to the level rather than to a sprite. Must match lamps.rs.
 const OWNER_FITTING = 0xfffffffeu;

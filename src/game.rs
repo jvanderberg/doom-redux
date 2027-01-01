@@ -6,7 +6,7 @@ use glam::{Mat4, Vec3, Vec4, vec3};
 use crate::Args;
 use crate::assets::Assets;
 use crate::engine::{Engine, Snapshot, TOUR_ON, TOUR_WANTED};
-use crate::gpu::{self, FrameUniform, Gpu, Options};
+use crate::gpu::{self, FrameUniform, Gpu, Options, Sizes};
 use crate::models::PIXEL_ASPECT;
 use crate::scene::{SPR_PLAYER, Scene, View};
 use crate::tour::{Stop, Tour};
@@ -233,7 +233,7 @@ impl Game {
     fn view(&mut self, gpu: &Gpu, alpha: f32, dt: f32) -> View {
         let p = self.snap.player;
         let f = self.snap.frame;
-        let (spread_x, spread_y) = Self::field(gpu.sizes().0.map(|v| v as f32));
+        let (spread_x, spread_y) = Self::field(gpu.sizes().out.map(|v| v as f32));
         let mut eye = Vec3::from(p.old).lerp(Vec3::from(p.pos), alpha);
         let turn = (p.angle - p.old_angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
         let (mut yaw, mut pitch, mut roll) = (p.old_angle + turn * alpha, self.pitch, 0.0);
@@ -278,7 +278,7 @@ impl Game {
     }
 
     fn uniform(&mut self, gpu: &Gpu, world: bool) -> FrameUniform {
-        let (out, size) = gpu.sizes();
+        let Sizes { out, size, full, prev } = gpu.sizes();
         let (out, size) = (out.map(|v| v as f32), size.map(|v| v as f32));
         let p = self.snap.player;
         let f = self.snap.frame;
@@ -375,7 +375,7 @@ impl Game {
             sun_color,
             exposure: 0.98 * (1.0 + 0.22 * self.engine.gamma() as f32),
             sky_color: sky.average,
-            weapon_scale: 1.0,
+            p0: 0.0,
             hud: [p.health.max(0) as f32, p.armor as f32, p.ammo as f32, p.keys as f32],
             hud_more: [p.max_ammo as f32, on(show_hud), self.health.1, spread],
             hud_face: [self.face.0 as f32, self.face.1 as f32, self.face.2, (p.weapon + p.weapons * 16) as f32],
@@ -387,7 +387,9 @@ impl Game {
             player_sprite: self.scene.sprites.iter().position(|s| s.flags & SPR_PLAYER != 0).unwrap_or(usize::MAX) as u32,
             classic: u32::from(!world),
             first_frame: u32::from(self.reset_history),
-            tex_scale: 1.0,
+            p1: 0,
+            full_size: full.map(|v| v as f32),
+            prev_size: prev.map(|v| v as f32),
         }
     }
 }
@@ -455,7 +457,7 @@ fn bench(game: &mut Game, gpu: &mut Gpu) -> Result<()> {
         let took = start.elapsed().as_secs_f32();
         (best, total) = (best.min(took), total + took);
     }
-    let (out, size) = gpu.sizes();
+    let Sizes { out, size, .. } = gpu.sizes();
     let ms = |seconds: f32, frames: u32| seconds * 1000.0 / frames as f32;
     println!(
         "{:.2} ms per frame ({:.2} ms of it CPU), {:.2} on average, at {size:?} -> {out:?}",

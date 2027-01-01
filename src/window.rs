@@ -16,6 +16,7 @@ use crate::engine::{Engine, Sources};
 use crate::game::{Game, internal_size};
 use crate::gpu::{self, Gpu, OUTPUT};
 use crate::loading::Loading;
+use crate::pace::Pace;
 use crate::tour::Tour;
 
 struct Display {
@@ -53,6 +54,7 @@ struct App {
     /// Engine keys currently down, so they can be let go when the window loses focus.
     held: Vec<u8>,
     fps: (u32, Instant),
+    pace: Pace,
 }
 
 pub fn run(engine: Engine, sources: Sources, args: Args) -> Result<()> {
@@ -70,6 +72,7 @@ pub fn run(engine: Engine, sources: Sources, args: Args) -> Result<()> {
         modifiers: ModifiersState::empty(),
         held: Vec::new(),
         fps: (0, now),
+        pace: Pace::new(),
     };
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
@@ -219,8 +222,19 @@ impl App {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let game = match &mut self.stage {
             Stage::Playing(game, gpu) => {
+                let began = Instant::now();
+                if self.args.scale.is_none() {
+                    gpu.set_size(self.pace.size(gpu.sizes().full));
+                }
                 game.render(gpu, dt, None, Some(&view));
                 display.queue.present(frame);
+                let cpu = began.elapsed().as_secs_f32() * 1000.0;
+                for (size, ms) in gpu.frame_times() {
+                    // Frames from before the last change say nothing about the resolution in use now.
+                    if size == self.pace.size(gpu.sizes().full) {
+                        self.pace.frame(ms + cpu);
+                    }
+                }
                 game
             }
             Stage::Loading(_, loading) => {
@@ -234,7 +248,9 @@ impl App {
         let elapsed = self.fps.1.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
             let place = game.tour.as_ref().map(Tour::title).unwrap_or_default();
-            display.window.set_title(&format!("doom-redux  {:.0} fps{place}", self.fps.0 as f32 / elapsed));
+            let scale = self.args.scale.map_or_else(|| self.pace.scale(), |_| 1.0);
+            let lowered = if scale < 1.0 { format!(", {:.0} % resolution", scale * 100.0) } else { String::new() };
+            display.window.set_title(&format!("doom-redux  {:.0} fps{lowered}{place}", self.fps.0 as f32 / elapsed));
             self.fps = (0, now);
         }
     }

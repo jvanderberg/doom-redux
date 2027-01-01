@@ -85,16 +85,18 @@ fn world_pos(pixel: vec2f, depth: f32) -> vec3f {
   let prev = pos.xy * 2.0 / F.size + textureLoad(t_direct, min(c * 2, vec2i(F.size) - 1), 0).rg;
   if (F.first_frame != 0u || any(prev < vec2f(0.0)) || any(prev > vec2f(1.0))) { return m; }
   let dev = sqrt(max(m2 / 25.0 - m * m, vec4f(0.0))) + 0.002;
-  let h = clamp(textureSampleLevel(t_ambient, clamp_sampler, prev, 0.0), m - dev, m + dev);
+  let was = floor(F.prev_size / 2.0);
+  let h = clamp(textureSampleLevel(t_ambient, clamp_sampler, within(prev * was, was, floor(F.full_size / 2.0)), 0.0), m - dev, m + dev);
   return mix(h, m, 0.07);
 }
 
 fn fog_at(px: vec2i) -> vec4f {
   var sum = vec4f(0.0);
-  let c = px / 2; let top = vec2i(F.size) / 2 - 1;
+  let c = px / 2;
   // Nine samples between texels weigh a five by five block.
   for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    sum += textureSampleLevel(t_fog, clamp_sampler, (vec2f(c) + 0.5 + vec2f(f32(x), f32(y)) * 1.5) / vec2f(top + 1), 0.0);
+    let at = vec2f(c) + 0.5 + vec2f(f32(x), f32(y)) * 1.5;
+    sum += textureSampleLevel(t_fog, clamp_sampler, within(at, floor(F.size / 2.0), floor(F.full_size / 2.0)), 0.0);
   } }
   return sum / 9.0;
 }
@@ -224,7 +226,7 @@ struct FV { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) 
   let n = m.xy * 2.0 - 1.0;
   let wob = vec2f(sin(v.uv.y * 40.0 + F.time * 7.0), cos(v.uv.x * 34.0 - F.time * 6.0)) * 0.006;
   let uv = v.pos.xy / F.size + n * vec2f(-0.035, 0.035) + wob;
-  let c = textureSampleLevel(t_scene, clamp_sampler, uv, 0.0).rgb;
+  let c = textureSampleLevel(t_scene, clamp_sampler, within(uv * F.size, F.size, F.full_size), 0.0).rgb;
   let rim = pow(clamp(length(n), 0.0, 1.0), 3.0);
   return vec4f(c * (0.5 - rim * 0.25) + vec3f(0.01, 0.014, 0.02) * rim, 1.0);
 }
@@ -244,7 +246,7 @@ struct FV { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) 
   for (var i = 0u; i < 8u; i++) {
     let a = f32(i) * 2.39996;
     let off = vec2f(cos(a), sin(a) * F.size.x / F.size.y) * 0.008 * sqrt((f32(i) + 0.5) / 8.0);
-    c += min(textureSampleLevel(t_scene, clamp_sampler, uv + off, 0.0).rgb, vec3f(0.22)) / 8.0;
+    c += min(textureSampleLevel(t_scene, clamp_sampler, within((uv + off) * F.size, F.size, F.full_size), 0.0).rgb, vec3f(0.22)) / 8.0;
   }
   let rim = pow(1.0 - facing, 3.0);
   return vec4f(c * (0.72 - 0.42 * (1.0 - facing)) + (c * 0.5 + vec3f(0.006, 0.008, 0.012)) * rim, 1.0);

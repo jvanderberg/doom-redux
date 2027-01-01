@@ -11,6 +11,7 @@ mod lamps;
 mod library;
 mod loading;
 mod models;
+mod pace;
 mod scene;
 mod tour;
 mod wads;
@@ -33,7 +34,7 @@ doom-redux [options] [-- engine arguments]
   --tour             visit the first episode without monsters, a new place every minute
                      (N next place, B the one before)
   --tour-stay N      seconds at each place (default 60)
-  --scale S          internal resolution relative to the window (default: automatic)
+  --scale S          fixed internal resolution relative to the window (default: lower only while a scene is heavy)
   --pixels           show the game's own textures instead of the materials built from them
   --pack FILE        material pack for surfaces that there is no recipe for
   --no-sound

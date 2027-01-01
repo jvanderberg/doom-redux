@@ -12,6 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::actors::Draw;
 use crate::assets::{Assets, Material, TexInfo, Texels, mips};
 use crate::models::VERTEX_SIZE;
+use crate::pace::Clock;
 use crate::scene::{SPR_FUZZ, SPR_MODEL, Scene};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -48,7 +49,7 @@ pub struct FrameUniform {
     pub sun_color: [f32; 3],
     pub exposure: f32,
     pub sky_color: [f32; 3],
-    pub weapon_scale: f32,
+    pub p0: f32,
     pub hud: [f32; 4],
     pub hud_more: [f32; 4],
     pub hud_face: [f32; 4],
@@ -60,7 +61,9 @@ pub struct FrameUniform {
     pub player_sprite: u32,
     pub classic: u32,
     pub first_frame: u32,
-    pub tex_scale: f32,
+    pub p1: u32,
+    pub full_size: [f32; 2],
+    pub prev_size: [f32; 2],
 }
 
 /// What to draw this frame besides the scene itself.
@@ -95,9 +98,20 @@ impl Storage {
     }
 }
 
+/// Everything in pixels.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    /// The window.
+    pub out: [u32; 2],
+    /// The picture rendered for it, before it is brought to the size of the window.
+    pub size: [u32; 2],
+    /// The most `size` can be. Targets are this large, so that `size` can change from one frame to the next.
+    pub full: [u32; 2],
+    /// `size` of the last frame, which the history buffers hold.
+    pub prev: [u32; 2],
+}
+
 struct Targets {
-    size: [u32; 2],
-    out: [u32; 2],
     gbuffer: Vec<wgpu::TextureView>,
     depth: wgpu::TextureView,
     raw: Vec<wgpu::TextureView>,
@@ -143,6 +157,8 @@ pub struct Gpu {
     hud_art: wgpu::TextureView,
     steps: Vec<wgpu::BindGroup>,
     targets: Targets,
+    sizes: Sizes,
+    clock: Option<Clock>,
     /// Vertices and indices of every model.
     meshes: [wgpu::Buffer; 2],
     world: Pass,
@@ -210,8 +226,6 @@ impl Targets {
         let trio = || (0..3).map(|_| make(HDR)).collect::<Vec<_>>();
         let output = || target(device, out, OUTPUT);
         Self {
-            size,
-            out,
             gbuffer: GBUFFER.iter().map(|f| make(*f)).collect(),
             depth: make(DEPTH),
             // Bounce light is traced at half resolution, reflections at half the width.
@@ -392,7 +406,8 @@ pub fn open_device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>
         adapter.get_info().name
     );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: needed,
+        // Without the clock the game simply runs at one resolution.
+        required_features: needed | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY),
         required_limits: adapter.limits(),
         ..wgpu::DeviceDescriptor::default()
     }))?;
@@ -524,6 +539,7 @@ impl Gpu {
         let meshes = [mesh(&assets.models.vertices, wgpu::BufferUsages::VERTEX), mesh(cast_slice(&assets.models.indices), wgpu::BufferUsages::INDEX)];
         let targets = Targets::new(&device, out, size);
         let storages = (0..11).map(|_| Storage::new(&device, 65536)).collect();
+        let clock = Clock::new(&device, &queue);
         let gpu = (device, queue);
         let base = upload_materials(&gpu, &material_layout, &assets.originals);
         let best = assets.enhanced.as_ref().map_or_else(|| base.clone(), |m| upload_materials(&gpu, &material_layout, m));
@@ -540,6 +556,8 @@ impl Gpu {
             hud_art,
             steps,
             targets,
+            sizes: Sizes { out, size, full: size, prev: size },
+            clock,
             meshes,
             world: passes.0,
             sprites: passes.1,
@@ -566,12 +584,23 @@ impl Gpu {
         })
     }
 
-    pub fn sizes(&self) -> ([u32; 2], [u32; 2]) {
-        (self.targets.out, self.targets.size)
+    pub fn sizes(&self) -> Sizes {
+        self.sizes
+    }
+
+    /// Renders at this size from now on, at most the one given to `resize`.
+    pub fn set_size(&mut self, size: [u32; 2]) {
+        self.sizes.size = [0, 1].map(|i| size[i].min(self.sizes.full[i]));
+    }
+
+    /// Size and milliseconds of frames the GPU has finished since the last call.
+    pub fn frame_times(&mut self) -> Vec<([u32; 2], f32)> {
+        self.clock.as_mut().map(|c| c.finished(&self.gpu.0)).unwrap_or_default()
     }
 
     pub fn resize(&mut self, out: [u32; 2], size: [u32; 2]) {
         self.targets = Targets::new(&self.gpu.0, out, size);
+        self.sizes = Sizes { out, size, full: size, prev: size };
     }
 
     pub fn set_overlay(&self, rgba: &[u8]) {
@@ -612,8 +641,10 @@ impl Gpu {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
+            timestamp_writes: self.clock.as_ref().and_then(Clock::first_pass),
             ..wgpu::RenderPassDescriptor::default()
         });
+        limit(&mut rp, self.sizes.size);
         rp.set_bind_group(0, scene_group, &[]);
         rp.set_bind_group(1, materials, &[]);
         rp.set_bind_group(3, &self.steps[0], &[]);
@@ -646,6 +677,9 @@ impl Gpu {
             self.storages[9].upload(&self.gpu, &scene.actors.capsules);
             self.storages[10].upload(&self.gpu, &scene.actors.marks);
         }
+        if let Some(clock) = self.clock.as_mut().filter(|_| options.world && self.profile.borrow().is_none()) {
+            clock.begin(self.sizes.size);
+        }
         if !options.hold_last {
             self.output_index ^= 1;
         }
@@ -669,10 +703,13 @@ impl Gpu {
         if options.world {
             self.draw_geometry(&mut encoder, scene, &scene_group, materials);
         }
-        let mut draw = |pass: &Pass, inputs: &wgpu::BindGroup, step: usize, targets: &[&wgpu::TextureView]| {
+        let size = self.sizes.size;
+        let (half, narrow) = (size.map(|v| v / 2), [size[0].div_ceil(2), size[1]]);
+        let mut draw = |pass: &Pass, inputs: &wgpu::BindGroup, step: usize, targets: &[&wgpu::TextureView], area: [u32; 2]| {
             let attachments: Vec<_> = targets.iter().map(|v| Some(fresh(v))).collect();
             let mut rp =
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, ..wgpu::RenderPassDescriptor::default() });
+            limit(&mut rp, area);
             rp.set_pipeline(&pass.pipeline);
             rp.set_bind_group(0, &scene_group, &[]);
             if pass.textured {
@@ -688,18 +725,18 @@ impl Gpu {
         let (scene_view, copy_view) = (view(&t.scene), view(&t.scene_copy));
         if options.world {
             let inputs = self.inputs(&self.light, &[&g[0], &g[1], &g[4], &t.depth]);
-            draw(&self.light, &inputs, 0, &[&t.raw[0], &t.geo[cur], &t.lit]);
+            draw(&self.light, &inputs, 0, &[&t.raw[0], &t.geo[cur], &t.lit], size);
             let inputs = self.inputs(&self.bounce, &[&g[0], &g[1], &g[4], &t.depth]);
-            draw(&self.bounce, &inputs, 0, &[&t.raw[1]]);
+            draw(&self.bounce, &inputs, 0, &[&t.raw[1]], half);
             let inputs = self.inputs(&self.mirror, &[&g[0], &g[1], &g[4], &t.depth]);
-            draw(&self.mirror, &inputs, 0, &[&t.raw[2]]);
+            draw(&self.mirror, &inputs, 0, &[&t.raw[2]], narrow);
 
             let h = &t.history;
             let inputs = self.inputs(
                 &self.temporal,
                 &[&t.raw[0], &t.raw[1], &t.raw[2], &t.geo[cur], &h[old][0], &h[old][1], &h[old][2], &t.geo[old], &g[3], &g[1]],
             );
-            draw(&self.temporal, &inputs, 0, &h[cur].iter().collect::<Vec<_>>());
+            draw(&self.temporal, &inputs, 0, &h[cur].iter().collect::<Vec<_>>(), size);
             for i in 0..ATROUS_PASSES {
                 let src = if i == 0 { &h[cur] } else { &t.filtered[(i - 1) & 1] };
                 // Bindings 4-7 are unused by this entry point; history of the other frame fills them.
@@ -708,19 +745,25 @@ impl Gpu {
                     self.inputs(pass, &[&src[0], &src[1], &src[2], &t.geo[cur], &h[old][0], &h[old][1], &h[old][2], &t.geo[old], &g[3], &g[1]]);
                 let dst = &t.filtered[i & 1];
                 let all: Vec<_> = dst.iter().collect();
-                draw(pass, &inputs, i, if i < ATROUS_FULL { &all } else { &all[1..2] });
+                draw(pass, &inputs, i, if i < ATROUS_FULL { &all } else { &all[1..2] }, size);
             }
             let f = &t.filtered[(ATROUS_PASSES - 1) & 1];
             let views = |fog, scene| [&g[0], &g[1], &g[2], &g[4], &t.depth, &f[0], &f[1], &f[2], fog, scene, &t.lit];
-            draw(&self.fog, &self.inputs(&self.fog, &views(&copy_view, &copy_view)), 0, &[&t.fog]);
+            draw(&self.fog, &self.inputs(&self.fog, &views(&copy_view, &copy_view)), 0, &[&t.fog], half);
             let mut blend = views(&t.fog, &copy_view);
             (blend[5], blend[6]) = (&g[3], &t.fog_history[old]);
-            draw(&self.fog_blend, &self.inputs(&self.fog_blend, &blend), 0, &[&t.fog_history[cur]]);
-            draw(&self.shade, &self.inputs(&self.shade, &views(&t.fog_history[cur], &copy_view)), 0, &[&scene_view]);
+            draw(&self.fog_blend, &self.inputs(&self.fog_blend, &blend), 0, &[&t.fog_history[cur]], half);
+            draw(&self.shade, &self.inputs(&self.shade, &views(&t.fog_history[cur], &copy_view)), 0, &[&scene_view], size);
         }
         drop(draw);
         self.finish_frame(encoder, scene, options, &scene_group, [&scene_view, &copy_view], surface);
         self.frame += 1;
+        if options.world {
+            self.sizes.prev = self.sizes.size;
+        }
+        if let Some(clock) = &mut self.clock {
+            clock.end();
+        }
     }
 
     /// Forward layer, anti-aliasing, bloom and everything drawn in screen space.
@@ -740,7 +783,9 @@ impl Gpu {
         let veiled = options.world && !scene.actors.veils.is_empty();
         let fuzzy = options.world && scene.sprites.iter().any(|s| s.flags & (SPR_FUZZ | SPR_MODEL) == SPR_FUZZ);
         if fuzzy || veiled {
-            encoder.copy_texture_to_texture(t.scene.as_image_copy(), t.scene_copy.as_image_copy(), t.scene.size());
+            let [width, height] = self.sizes.size;
+            let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(t.scene.as_image_copy(), t.scene_copy.as_image_copy(), extent);
         }
         if fuzzy || veiled || (options.world && !scene.particles.is_empty()) {
             // The first two sample only the scene copy. Binding 4 is the depth buffer elsewhere in this
@@ -759,6 +804,7 @@ impl Gpu {
                 }),
                 ..wgpu::RenderPassDescriptor::default()
             });
+            limit(&mut rp, self.sizes.size);
             rp.set_bind_group(0, scene_group, &[]);
             rp.set_bind_group(1, materials, &[]);
             rp.set_bind_group(3, &self.steps[0], &[]);
@@ -786,8 +832,12 @@ impl Gpu {
                 },
                 ..fresh(target)
             };
-            let mut rp = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(attachment)], ..wgpu::RenderPassDescriptor::default() });
+            let last = pass.name == if surface.is_some() { "present" } else { "finish" };
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(attachment)],
+                timestamp_writes: self.clock.as_ref().filter(|_| last).and_then(Clock::last_pass),
+                ..wgpu::RenderPassDescriptor::default()
+            });
             rp.set_pipeline(&pass.pipeline);
             rp.set_bind_group(0, scene_group, &[]);
             if pass.textured {
@@ -819,12 +869,15 @@ impl Gpu {
             draw(&self.present, &self.inputs(&self.present, &[&outputs[0], &outputs[1]]), surface, false);
         }
         drop(draw);
+        if let Some(clock) = &self.clock {
+            clock.collect(&mut encoder);
+        }
         self.gpu.1.submit([encoder.finish()]);
     }
 
     /// Reads back the last rendered frame as RGB.
     pub fn read_output(&self) -> Result<(u32, u32, Vec<u8>)> {
-        let [w, h] = self.targets.out;
+        let [w, h] = self.sizes.out;
         let stride = (w * 4).next_multiple_of(256);
         let buffer = self.gpu.0.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -878,6 +931,12 @@ impl Gpu {
         self.gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
     }
+}
+
+/// Confines drawing to the part of the targets in use.
+fn limit(pass: &mut wgpu::RenderPass<'_>, [width, height]: [u32; 2]) {
+    pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+    pass.set_scissor_rect(0, 0, width, height);
 }
 
 /// A colour target whose old contents do not matter.
