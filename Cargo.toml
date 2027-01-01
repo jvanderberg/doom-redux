@@ -1,0 +1,38 @@
+[package]
+name = "doom-redux"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "A ray-traced renderer for classic Doom WADs, driven by the original GPL game engine"
+repository = "https://github.com/jvanderberg/doom-redux"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+cpal = "0.17"
+flate2 = "1"
+glam = { version = "0.30", features = ["bytemuck"] }
+pollster = "0.4"
+png = "0.18"
+realfft = "3"
+rustfft = "6"
+sha1 = "0.10"
+ttf-parser = "0.25"
+wgpu = { version = "31", features = ["metal"] }
+winit = "0.30"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

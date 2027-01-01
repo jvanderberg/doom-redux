@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST: 1.100.1
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST"
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Lints
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release --locked
+
+  # Unsigned: this checks that the app builds. Signed, notarized builds come from release.yml.
+  bundle:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          rustup default "$RUST"
+
+      - name: Build the app
+        run: scripts/bundle.sh
+
+      - name: Build every material from the shareware WAD
+        run: |
+          "dist/Doom Redux.app/Contents/MacOS/doom-redux" --forge "$RUNNER_TEMP/materials.pack"

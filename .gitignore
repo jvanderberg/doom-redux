@@ -1,0 +1,10 @@
+target/
+wads/*
+!wads/doom1.wad
+.DS_Store
+/screenshots/
+/cache/
+/models/
+/.venv/
+__pycache__/
+/dist/
