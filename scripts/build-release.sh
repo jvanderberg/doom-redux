@@ -6,7 +6,8 @@
 #
 # Notarization credentials come from NOTARY_APPLE_ID / NOTARY_PASSWORD (an app-specific password)
 # / NOTARY_TEAM_ID, or from a notarytool keychain profile named in NOTARY_PROFILE.
-# Output: dist/Doom-Redux-VERSION.dmg and its .sha256.
+# Output: dist/Doom-Redux.dmg and its .sha256. The name has no version in it so that the README can link
+# to the latest release's file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,7 +26,7 @@ IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK:?}"' EXIT
 APP="dist/Doom Redux.app"
-DMG="dist/Doom-Redux-$VERSION.dmg"
+DMG="dist/Doom-Redux.dmg"
 
 scripts/bundle.sh "$VERSION"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"

@@ -7,10 +7,26 @@ sculpted 3D models in place of the sprites, rebuilt wall and floor materials, sm
 animation, haze and a new HUD. Speed, monsters and levels are the original's, because the game
 underneath still is the original GPL engine.
 
+**[Download for Mac](https://github.com/jvanderberg/doom-redux/releases/latest/download/Doom-Redux.dmg)**
+(Apple silicon, notarized, shareware episode included) · [all releases](https://github.com/jvanderberg/doom-redux/releases)
+
+## Before and after
+
+The same spot in the same level, in the original look on the left and the new one on the right. The
+light in the new one comes from the lamps, flames, screens and pools themselves.
+
+![A torch lights a room red](docs/torch.jpg)
+![Glowing waste lights a canyon](docs/canal.jpg)
+![Candles against a metal wall](docs/candle.jpg)
+![The blue door, lit only by its own lamps](docs/bluedoor.jpg)
+![Barrels under a ceiling of waste](docs/blood.jpg)
+![The red keycard in front of the screens](docs/redkey.jpg)
+
+Press `` ` `` while playing to switch between the two.
+
 ## Playing
 
-Download the disk image from [Releases](../../releases), drag Doom Redux to Applications and open it.
-It needs a Mac with Apple silicon.
+Open the disk image, drag Doom Redux to Applications and start it. It needs a Mac with Apple silicon.
 
 The shareware episode of Doom is included. To play a game you own instead, put its WAD (`doom.wad`,
 `doom2.wad`, …) in `~/Library/Application Support/doom-redux`.

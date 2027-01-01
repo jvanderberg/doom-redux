@@ -59,6 +59,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          DMG="dist/Doom-Redux-${GITHUB_REF_NAME#v}.dmg"
-          gh release create "$GITHUB_REF_NAME" "$DMG" "$DMG.sha256" \
+          gh release create "$GITHUB_REF_NAME" dist/Doom-Redux.dmg dist/Doom-Redux.dmg.sha256 \
             --title "Doom Redux ${GITHUB_REF_NAME}" --generate-notes
