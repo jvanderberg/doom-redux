@@ -40,7 +40,7 @@ fn world_pos(pixel: vec2f, depth: f32) -> vec3f {
     // One shadow ray per step, aimed at a light picked in proportion to what it would add here.
     // Picking evenly instead leaves visible blotches around every lamp.
     let first = grid[base + 4u]; let last = first + min(grid[base + 5u], 24u);
-    var total = 0.0; var pick = 0u; var add = vec3f(0.0);
+    var total = 0.0; var pick = 0u; var add = vec3f(0.0); var u = rand();
     for (var k = first; k < last; k++) {
       let li = lights[grid[k]];
       let to = li.pos - p; let d2 = dot(to, to);
@@ -52,12 +52,13 @@ fn world_pos(pixel: vec2f, depth: f32) -> vec3f {
       let e = li.color * arriving(li, to, d2) * share;
       let w = luma(e);
       total += w;
-      if (rand() * total < w) { pick = grid[k]; add = e / max(w, 1e-6); }
+      let part = w / max(total, 1e-12);
+      if (u < part) { pick = grid[k]; add = e / max(w, 1e-6); u /= part; } else { u = (u - part) / (1.0 - part); }
     }
     let chance = clamp(total * 4.0, 0.15, 1.0);
     if (total > 1e-4 && rand() <= chance && !occluded(p, lights[pick].pos, lights[pick].owner, NO_SPRITE)) { l_in += add * total / chance; }
     l_in += add * total * 0.2; // what the dust itself passes on
-    if (luma(F.sun_color) > 0.0 && (i & 1) == i32(F.index & 1u)) {
+    if (luma(F.sun_color) > 0.0 && (i & 1) == i32(F.index & 1u) && sun_near(p)) {
       if (trace(p, F.sun_dir, 20000.0, false, NO_SPRITE, 0.0).kind == HIT_SKY) {
         let g = 0.6; let mu = dot(d, F.sun_dir);
         l_in += F.sun_color * 0.45 * (0.35 + 0.65 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5) * 0.25);
@@ -91,10 +92,11 @@ fn world_pos(pixel: vec2f, depth: f32) -> vec3f {
 fn fog_at(px: vec2i) -> vec4f {
   var sum = vec4f(0.0);
   let c = px / 2; let top = vec2i(F.size) / 2 - 1;
-  for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
-    sum += textureLoad(t_fog, clamp(c + vec2i(x, y), vec2i(0), top), 0);
+  // Nine samples between texels weigh a five by five block.
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    sum += textureSampleLevel(t_fog, clamp_sampler, (vec2f(c) + 0.5 + vec2f(f32(x), f32(y)) * 1.5) / vec2f(top + 1), 0.0);
   } }
-  return sum / 25.0;
+  return sum / 9.0;
 }
 
 @fragment fn shade(@builtin(position) pos: vec4f) -> @location(0) vec4f {

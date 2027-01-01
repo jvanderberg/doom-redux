@@ -99,7 +99,7 @@ fn distance(l: &Line, p: Vec2) -> f32 {
 }
 
 /// The sector a point lies in: the one facing it on the nearest line to its right.
-fn sector_at(snap: &Snapshot, p: Vec2) -> Option<usize> {
+pub fn sector_at(snap: &Snapshot, p: Vec2) -> Option<usize> {
     let mut best = (f32::MAX, -1);
     for l in &snap.lines {
         if (l.y1 > p.y) == (l.y2 > p.y) {

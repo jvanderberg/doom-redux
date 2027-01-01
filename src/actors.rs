@@ -60,6 +60,8 @@ pub type Bone = [[f32; 4]; 3];
 pub struct Draw {
     pub level: Level,
     pub instance: u32,
+    /// Where it stands and how far it reaches sideways and up; nothing for what is always in view.
+    pub bounds: Option<(Vec3, f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -338,14 +340,17 @@ impl Actors {
     fn push(&mut self, bones: &[Affine3A], last: &[Affine3A], instance: GpuInstance) -> u32 {
         let at = self.bones.len() as u32;
         self.bones.extend(bones.iter().map(rows));
-        self.bones.extend(last.iter().map(rows));
-        self.instances.push(GpuInstance { bones: at, prev: at + bones.len() as u32, ..instance });
+        let still = bones == last;
+        if !still {
+            self.bones.extend(last.iter().map(rows));
+        }
+        self.instances.push(GpuInstance { bones: at, prev: if still { at } else { at + bones.len() as u32 }, ..instance });
         self.instances.len() as u32 - 1
     }
 
-    fn push_solid(&mut self, bones: &[Affine3A], last: &[Affine3A], instance: GpuInstance, level: Level) {
+    fn push_solid(&mut self, bones: &[Affine3A], last: &[Affine3A], instance: GpuInstance, level: Level, bounds: Option<(Vec3, f32, f32)>) {
         let instance = self.push(bones, last, instance);
-        self.draws.push(Draw { level, instance });
+        self.draws.push(Draw { level, instance, bounds });
     }
 
     /// Advances and places one thing.
@@ -457,7 +462,7 @@ impl Actors {
             let far = pos.distance(view.eye) > COARSE_BEYOND;
             let level = model.levels[usize::from(far).min(model.levels.len() - 1)];
             let instance = self.push(&bones, &last, GpuInstance { sprite, tint: [1.0, 1.0, 1.0, glow], ..GpuInstance::default() });
-            if veiled { &mut self.veils } else { &mut self.draws }.push(Draw { level, instance });
+            if veiled { &mut self.veils } else { &mut self.draws }.push(Draw { level, instance, bounds: Some((pos, reach, top)) });
         }
         Some(Placed { pos, reach, top, capsules: [first, self.capsules.len() as u32 - first], muzzle })
     }
@@ -473,7 +478,7 @@ impl Scene {
     /// Follows a short move through the map. Updates `floor` to the height under the end point.
     pub fn sweep(&self, a: Vec3, b: Vec3, floor: &mut f32) -> Option<Contact> {
         let (p, d) = (vec2(a.x, a.y), vec2(b.x - a.x, b.y - a.y));
-        let mut crossed: Vec<(f32, &crate::scene::GpuLine, bool)> = Vec::new();
+        let mut crossed: Vec<(f32, &crate::scene::LineInfo, bool)> = Vec::new();
         let middle = (a + b) * 0.5;
         for cell in self.cells_around(middle, d.length() * 0.5 + 1.0) {
             for &i in &self.line_cells[cell] {
@@ -645,7 +650,7 @@ impl Scene {
             let last = d.last.replace(world).unwrap_or(world);
             if view.sees(d.pos, 4.0) && d.pos.distance(view.eye) < 1400.0 {
                 let instance = GpuInstance { sprite: u32::MAX, tint: [1.0; 4], ..GpuInstance::default() };
-                self.actors.push_solid(&[world], &[last], instance, library.models[d.model].levels[0]);
+                self.actors.push_solid(&[world], &[last], instance, library.models[d.model].levels[0], Some((d.pos - vec3(0.0, 0.0, 4.0), 4.0, 8.0)));
             }
         }
         debris.retain(|d| d.age < d.life);
@@ -795,9 +800,9 @@ impl Scene {
         // Invisible hands are only seen by how they bend the light, like a spectre.
         if p.invis > 128 || p.invis & 8 != 0 {
             let instance = self.actors.push(&bones, &last, instance);
-            self.actors.veils.push(Draw { level: model.levels[0], instance });
+            self.actors.veils.push(Draw { level: model.levels[0], instance, bounds: None });
         } else {
-            self.actors.push_solid(&bones, &last, instance, model.levels[0]);
+            self.actors.push_solid(&bones, &last, instance, model.levels[0], None);
         }
 
         if fired {

@@ -10,9 +10,8 @@ const BOUNCE = 0.45;
 // that is a share of the exact sum. So an unshadowed highlight is perfectly steady.
 struct LightOut {
   @location(0) direct: vec4f,   // tint of the light that arrives, relative to `lit.a`; share of the highlight left
-  @location(1) specular: vec4f, // reflections
-  @location(2) geo: vec4f,      // geometric normal, view depth
-  @location(3) lit: vec4f,      // unshadowed highlight, unshadowed diffuse strength
+  @location(1) geo: vec4f,      // geometric normal, view depth
+  @location(2) lit: vec4f,      // unshadowed highlight, unshadowed diffuse strength
 }
 fn mean3(c: vec3f) -> f32 { return dot(c, vec3f(1.0 / 3.0)); }
 
@@ -30,7 +29,8 @@ fn ggx(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
   let nh = max(dot(n, h), 0.0); let nl = max(dot(n, l), 0.0); let nv = max(dot(n, v), 0.05);
   let q = nh * nh * (a2 - 1.0) + 1.0;
   let vis = 0.25 / (mix(nl, 1.0, a * 0.5) * mix(nv, 1.0, a * 0.5) + 1e-3);
-  let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+  let x = 1.0 - max(dot(h, v), 0.0); let x2 = x * x;
+  let f = f0 + (1.0 - f0) * (x2 * x2 * x);
   return f * min(a2 / (q * q), 60.0) * vis * nl;
 }
 
@@ -76,7 +76,6 @@ fn skim(ng: vec3f, l: vec3f, flat_card: bool) -> f32 { return select(smoothstep(
   let spread = 1.0 - length(lean) / count;
   let gloss_rough = pow(min(pow(max(rough, 0.2), 4.0) + min(spread * 2.5, 0.35), 1.0), 0.25);
 
-  var spec = vec3f(0.0);
   var arrived = vec3f(0.0);  // diffuse light that got through, except from sampled lamps
   var steady = 0.0;          // strength of the sources behind `arrived`, had nothing been in the way
   var sheen = vec3f(0.0); var sheen_left = 0.0;
@@ -86,7 +85,8 @@ fn skim(ng: vec3f, l: vec3f, flat_card: bool) -> f32 { return select(smoothstep(
   if (F.effect.y > 0.0) { arrived += vec3f(0.35) * F.effect.y; steady = mean3(arrived); } // light amplification visor
   let sun = dot(n, F.sun_dir) * skim(ng, F.sun_dir, flat_card);
   if (sun > 0.0 && luma(F.sun_color) > 0.0) {
-    let seen = select(0.0, 1.0, sun_visible(start, self_sprite));
+    var seen = 0.0;
+    if (sun_near(start) && sun_visible(start, self_sprite)) { seen = 1.0; }
     arrived += F.sun_color * sun * seen; steady += mean3(F.sun_color) * sun;
     sheen = F.sun_color * ggx(n, v, F.sun_dir, gloss_rough, f0) * skim(ng, F.sun_dir, flat_card); sheen_left = mean3(sheen) * seen;
   }
@@ -95,29 +95,26 @@ fn skim(ng: vec3f, l: vec3f, flat_card: bool) -> f32 { return select(smoothstep(
   if (cell_ok(c)) {
     let base = cell_base(c);
     let first = grid[base + 4u]; let last = first + min(grid[base + 5u], 24u);
-    var weight: array<vec2f, 24>; var sum = vec2f(0.0); // diffuse, highlight
+    var sum = vec2f(0.0); var pick = vec3u(NO_SPRITE); var u = vec3f(rand(), 0.0, rand()); u.y = fract(u.x + 0.5);
     for (var k = first; k < last; k++) {
       let l = lights[grid[k]];
       if (l.owner == self_sprite && lamp) { arrived += l.color * 0.15; steady += mean3(l.color) * 0.15; continue; }
       let to = l.pos - p;
       let d2 = max(dot(to, to), 1.0);
       if (d2 > l.radius * l.radius || (l.owner <= OWNER_POOL && l.owner >= OWNER_VAULT && (flags & 4u) != 0u)) { continue; } // a pit does not light itself
-      let ld = to * inverseSqrt(d2); let power = arriving(l, to, d2) * skim(ng, ld, flat_card);
+      let ld = to * inverseSqrt(d2); let graze = skim(ng, ld, flat_card);
+      if (graze <= 0.0) { continue; }
+      let power = arriving(l, to, d2) * graze;
       let shine = l.color * power * ggx(n, v, ld, gloss_rough, f0);
       let w = vec2f(facing(dot(n, ld), flat_card) * power * mean3(l.color), mean3(shine));
-      weight[k - first] = w; sum += w; sheen += shine;
+      sum += w;
+      let p = w.xxy / max(sum.xxy, vec3f(1e-12)); let take = u < p;
+      pick = select(pick, vec3u(grid[k]), take);
+      u = select((u - p) / max(1.0 - p, vec3f(1e-6)), u / max(p, vec3f(1e-6)), take); sheen += shine;
     }
     // Shadow rays go to lamps in proportion to what they add, evenly spread over the sum.
     total = sum.x;
-    let u = rand(); let rays = select(1.0, 2.0, total > 0.06);
-    let aim = vec3f(u / rays, (u + 1.0) / rays, rand()) * vec3f(total, total, sum.y);
-    var pick = vec3u(NO_SPRITE); var run = vec2f(0.0);
-    for (var k = first; k < last; k++) {
-      let w = weight[k - first]; let next = run + w;
-      if (w.x > 0.0) { if (aim.x >= run.x && aim.x < next.x) { pick.x = grid[k]; } if (aim.y >= run.x && aim.y < next.x) { pick.y = grid[k]; } }
-      if (w.y > 0.0 && aim.z >= run.y && aim.z < next.y) { pick.z = grid[k]; }
-      run = next;
-    }
+    let rays = select(1.0, 2.0, total > 0.06);
     if (rays < 1.5) { pick.y = NO_SPRITE; }
     if (sum.y < 0.004) { pick.z = NO_SPRITE; sheen_left += sum.y; }
     var clear = vec3f(0.0);
@@ -139,22 +136,38 @@ fn skim(ng: vec3f, l: vec3f, flat_card: bool) -> f32 { return select(smoothstep(
   o.direct = vec4f(arrived / max(strength, 1e-5), min(sheen_left / max(bright, 1e-5), 1.0));
   o.lit = vec4f(sheen * min(1.0, 4.0 / max(bright, 1e-5)), strength);
 
-  // Reflections for anything polished or wet.
-  let gloss = smoothstep(0.42, 0.15, rough);
-  if (gloss > 0.0 || am.a > 0.6) {
-    let a = rough * rough; let u = rand(); let phi = rand() * 2.0 * PI;
-    let ct = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u)); let st = sqrt(max(1.0 - ct * ct, 0.0));
-    let hv = basis(n) * vec3f(st * cos(phi), st * sin(phi), ct);
-    var r = reflect(-v, hv);
-    if (dot(r, ng) < 0.02) { r = normalize(r + ng * (0.03 - dot(r, ng))); }
-    let rh = trace(start, r, 6000.0, true, self_sprite, 0.0);
-    let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-    let lod = clamp(log2(rh.t * 0.01) + rough * 5.0, 0.0, 6.0);
-    spec += min(radiance(rh, start, r, lod, true), vec3f(mix(5.0, 0.9, smoothstep(0.08, 0.32, rough)))) * f * max(gloss, am.a * 0.6);
-  }
-  o.specular = vec4f(spec, 1.0);
   o.geo = vec4f(ng, dot(p - F.eye, F.forward));
   return o;
+}
+
+// Reflections for anything polished or wet, at half the width; see mirror_pixel().
+@fragment fn mirror(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let px = min(mirror_pixel(vec2i(pos.xy)), vec2i(F.size) - 1);
+  let id = textureLoad(g_id, px, 0).r;
+  let flags = (id >> 12u) & 15u;
+  let nr = textureLoad(g_normal, px, 0); let am = textureLoad(g_albedo, px, 0);
+  let n = nr.xyz; let rough = max(nr.w, 0.04);
+  let gloss = smoothstep(0.42, 0.15, rough);
+  if ((flags & 1u) != 0u || (gloss <= 0.0 && am.a <= 0.6)) { return vec4f(0.0); }
+  seed(vec2u(px), 3u);
+  let ng = unpack_normal(id);
+  let ndc = (vec2f(px) + 0.5) / F.size * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0) - F.jitter;
+  let wp = F.inv_view_proj * vec4f(ndc, textureLoad(g_depth, px, 0), 1.0);
+  let p = wp.xyz / wp.w;
+  let v = normalize(F.eye - p);
+  var self_sprite = select((id & 4095u) - 1u, NO_SPRITE, (id & 4095u) == 0u);
+  if ((flags & 2u) != 0u) { self_sprite = F.player_sprite; }
+  let start = p + ng * 0.35 + v * 0.1;
+  let f0 = mix(vec3f(0.04), am.rgb, am.a);
+  let a = rough * rough; let u = rand(); let phi = rand() * 2.0 * PI;
+  let ct = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u)); let st = sqrt(max(1.0 - ct * ct, 0.0));
+  let hv = basis(n) * vec3f(st * cos(phi), st * sin(phi), ct);
+  var r = reflect(-v, hv);
+  if (dot(r, ng) < 0.02) { r = normalize(r + ng * (0.03 - dot(r, ng))); }
+  let h = trace(start, r, 6000.0, true, self_sprite, 0.0);
+  let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  let lod = clamp(log2(h.t * 0.01) + rough * 5.0, 0.0, 6.0);
+  return vec4f(min(radiance(h, start, r, lod, true), vec3f(mix(5.0, 0.9, smoothstep(0.08, 0.32, rough)))) * f * max(gloss, am.a * 0.6), 1.0);
 }
 
 // Bounce light at half resolution: soft enough that the filters restore the rest.

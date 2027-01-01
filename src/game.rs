@@ -370,7 +370,7 @@ impl Game {
             grid_size: self.scene.grid_size,
             sky_tex: f.sky_texture.max(0) as u32,
             flags: u32::from(self.light_only),
-            sun_dir: vec3(0.42, 0.31, 0.62).normalize().into(),
+            sun_dir: crate::scene::SUN.normalize().into(),
             ambient: 0.034,
             sun_color,
             exposure: 0.98 * (1.0 + 0.22 * self.engine.gamma() as f32),
@@ -435,6 +435,60 @@ fn save(gpu: &Gpu, path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Times whole frames, then every pass on its own. The machine is rarely idle, so the quickest of several tries counts.
+fn bench(game: &mut Game, gpu: &mut Gpu) -> Result<()> {
+    const BLOCKS: u32 = 24;
+    const FRAMES: u32 = 8;
+    let (mut best, mut total, mut cpu) = (f32::MAX, 0.0, 0.0);
+    for _ in 0..BLOCKS {
+        // Waiting after every frame would leave the GPU idle long enough to clock itself down,
+        // so keep a queue of work and measure throughput.
+        let start = std::time::Instant::now();
+        for i in 0..FRAMES {
+            let begin = std::time::Instant::now();
+            game.render(gpu, 0.0, Some(1.0), None);
+            cpu += begin.elapsed().as_secs_f32();
+            if i % 4 == 3 {
+                gpu.wait()?;
+            }
+        }
+        let took = start.elapsed().as_secs_f32();
+        (best, total) = (best.min(took), total + took);
+    }
+    let (out, size) = gpu.sizes();
+    let ms = |seconds: f32, frames: u32| seconds * 1000.0 / frames as f32;
+    println!(
+        "{:.2} ms per frame ({:.2} ms of it CPU), {:.2} on average, at {size:?} -> {out:?}",
+        ms(best, FRAMES),
+        ms(cpu, FRAMES * BLOCKS),
+        ms(total, FRAMES * BLOCKS)
+    );
+    let mut quickest: Vec<(&str, f32)> = Vec::new();
+    for _ in 0..24 {
+        gpu.wait()?;
+        gpu.start_profile();
+        game.render(gpu, 0.0, Some(1.0), None);
+        // Passes of the same name within one frame add up.
+        let mut frame: Vec<(&str, f32)> = Vec::new();
+        for (name, ms) in gpu.take_timings() {
+            match frame.iter_mut().find(|t| t.0 == name) {
+                Some(t) => t.1 += ms,
+                None => frame.push((name, ms)),
+            }
+        }
+        for (name, ms) in frame {
+            match quickest.iter_mut().find(|t| t.0 == name) {
+                Some(t) => t.1 = t.1.min(ms),
+                None => quickest.push((name, ms)),
+            }
+        }
+    }
+    for (name, ms) in quickest {
+        println!("{ms:6.2} ms  {name}");
+    }
+    Ok(())
+}
+
 pub fn headless(mut game: Game, args: &Args) -> Result<()> {
     let instance = wgpu::Instance::default();
     let (_, device, queue) = gpu::open_device(&instance, None)?;
@@ -487,42 +541,10 @@ pub fn headless(mut game: Game, args: &Args) -> Result<()> {
         game.scene.lights.len(),
         game.scene.lines.len()
     );
+    let corners: u32 = game.scene.actors.draws.iter().map(|d| d.level.indices).sum();
+    println!("models drawn {}, triangles {}", game.scene.actors.draws.len(), corners / 3);
     if args.bench {
-        const FRAMES: u32 = 240;
-        let mut cpu = 0.0;
-        let start = std::time::Instant::now();
-        // Waiting after every frame would leave the GPU idle long enough to clock itself down,
-        // so keep a queue of work and measure throughput.
-        for i in 0..FRAMES {
-            let begin = std::time::Instant::now();
-            game.render(&mut gpu, 0.0, Some(1.0), None);
-            cpu += begin.elapsed().as_secs_f32();
-            if i % 4 == 3 {
-                gpu.wait()?;
-            }
-        }
-        println!(
-            "{:.2} ms per frame ({:.2} ms of it CPU) at {:?} -> {:?}",
-            start.elapsed().as_secs_f32() * 1000.0 / FRAMES as f32,
-            cpu * 1000.0 / FRAMES as f32,
-            gpu.sizes().1,
-            gpu.sizes().0
-        );
-        let mut totals: Vec<(&str, f32)> = Vec::new();
-        for _ in 0..30 {
-            gpu.wait()?;
-            gpu.start_profile();
-            game.render(&mut gpu, 0.0, Some(1.0), None);
-            for (name, ms) in gpu.take_timings() {
-                match totals.iter_mut().find(|t| t.0 == name) {
-                    Some(t) => t.1 += ms / 30.0,
-                    None => totals.push((name, ms / 30.0)),
-                }
-            }
-        }
-        for (name, ms) in totals {
-            println!("{ms:6.2} ms  {name}");
-        }
+        bench(&mut game, &mut gpu)?;
     }
     if let Some(path) = &args.shot {
         save(&gpu, path)?;

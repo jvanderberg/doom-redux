@@ -8,12 +8,14 @@ use glam::{Mat3, Vec2, Vec3, vec2, vec3};
 use crate::actors::{Actors, Look, Role, look};
 use crate::assets::Assets;
 use crate::engine::{Mobj, Snapshot};
-use crate::lamps::Lamps;
+use crate::lamps::{Lamps, sector_at};
 
 const FULLBRIGHT: i32 = 0x8000;
 const MF_SHADOW: i32 = 0x40000;
 const MF_NOSECTOR: i32 = 0x8;
 pub const CELL: f32 = 128.0;
+/// Towards the sun.
+pub const SUN: Vec3 = vec3(0.42, 0.31, 0.62);
 
 pub const SPR_FULLBRIGHT: u32 = 1;
 pub const SPR_PLAYER: u32 = 2;
@@ -50,14 +52,32 @@ pub struct GpuSide {
     pub pad: [u32; 2],
 }
 
+/// A wall line as the ray tracer meets it, repeated in every grid cell it touches.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
-pub struct GpuLine {
+pub struct GpuWall {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    /// The opening one can look through. Upside down where there is none.
+    pub low: f32,
+    pub high: f32,
+    /// Both sides, 0xffff for none.
+    pub sides: u32,
+    /// The map's own line flags plus the two below.
+    pub flags: u32,
+}
+/// Has something hanging in its opening: a grate or a railing.
+const WALL_GRATE: u32 = 1 << 16;
+/// Open to the sky on both sides, so nothing stops a ray above it.
+const WALL_SKY: u32 = 1 << 17;
+
+/// A line of the level as the scene builder needs it.
+#[derive(Clone, Copy, Default)]
+pub struct LineInfo {
     pub a: [f32; 2],
     pub b: [f32; 2],
     pub side: [i32; 2],
     pub flags: u32,
-    pub pad: u32,
 }
 
 #[repr(C)]
@@ -193,11 +213,14 @@ impl View {
 pub struct Scene {
     pub sectors: Vec<GpuSector>,
     pub sides: Vec<GpuSide>,
-    pub lines: Vec<GpuLine>,
+    pub lines: Vec<LineInfo>,
+    /// Cell after cell, those that can block light first.
+    pub walls: Vec<GpuWall>,
     pub sprites: Vec<GpuSprite>,
     pub lights: Vec<GpuLight>,
     pub particles: Vec<GpuParticle>,
-    /// Four (offset, count) tables per cell, then item lists: lines, sprites, lights, marks.
+    /// Four (offset, count) tables per cell, then item lists: sprites, lights, marks. The first table points
+    /// into `walls` and has the number of blocking ones in the upper half of its count.
     pub grid: Vec<u32>,
     pub grid_origin: Vec2,
     pub grid_size: [u32; 2],
@@ -211,6 +234,8 @@ pub struct Scene {
     pub solid_weapon: bool,
 
     pub(crate) line_cells: Vec<Vec<u32>>,
+    /// Cells the sun might shine into.
+    sunny: Vec<bool>,
     lamps: Lamps,
     /// Index of the first of the level's own lamps in `lights`.
     first_lamp: u32,
@@ -314,7 +339,29 @@ impl Scene {
                 }
             }
         }
-        self.lines = snap.lines.iter().map(|l| GpuLine { a: [l.x1, l.y1], b: [l.x2, l.y2], side: l.side, flags: l.flags as u32, pad: 0 }).collect();
+        self.lines = snap.lines.iter().map(|l| LineInfo { a: [l.x1, l.y1], b: [l.x2, l.y2], side: l.side, flags: l.flags as u32 }).collect();
+    }
+
+    /// Most rooms have no opening to the sky anywhere near, so looking for the sun from there is wasted effort.
+    fn find_sun(&mut self, snap: &Snapshot) {
+        let open = |sector: usize| (snap.sectors[sector].ceil_pic == snap.frame.sky_flat).then_some(snap.sectors[sector].ceil);
+        let lowest = snap.sectors.iter().fold(f32::MAX, |z, s| z.min(s.floor.min(s.old_floor)));
+        self.sunny = vec![false; self.line_cells.len()];
+        for (c, lines) in self.line_cells.iter().enumerate() {
+            let corner = self.grid_origin + vec2((c as u32 % self.grid_size[0]) as f32, (c as u32 / self.grid_size[0]) as f32) * CELL;
+            let sides = lines.iter().flat_map(|&i| self.lines[i as usize].side).filter_map(|s| usize::try_from(s).ok());
+            let here = sides.map(|s| snap.sides[s].sector as usize).chain(sector_at(snap, corner + CELL * 0.5));
+            let Some(top) = here.filter_map(open).max_by(f32::total_cmp) else { continue };
+            // Everything from which a ray to the sun could leave through this patch of sky.
+            let reach = (top - lowest).max(0.0) / SUN.z + 64.0;
+            for k in 0..=(reach / (CELL * 0.25)) as u32 {
+                let low = corner - SUN.truncate() * (k as f32 * CELL * 0.25) - 8.0;
+                let middle = (low + CELL * 0.5 + 8.0).extend(0.0);
+                for cell in self.cells_around(middle, CELL * 0.5 + 8.0) {
+                    self.sunny[cell] = true;
+                }
+            }
+        }
     }
 
     pub(crate) fn cells_around(&self, p: Vec3, r: f32) -> impl Iterator<Item = usize> + use<> {
@@ -337,6 +384,7 @@ impl Scene {
             self.live.clear();
             self.actors.forget();
             self.index_lines(snap);
+            self.find_sun(snap);
             self.lamps.place(snap, assets, self.grid_origin, self.grid_size);
         }
         let mix = |a: f32, b: f32| a + (b - a) * alpha;
@@ -390,6 +438,7 @@ impl Scene {
         self.step_marks(dt);
         self.step_particles(dt);
         self.build_grid();
+        self.hide_models();
     }
 
     fn add_mobj(&mut self, m: &Mobj, mut pos: Vec3, (changed, fresh): (bool, bool), assets: &Assets, (me, view): (i32, &View)) {
@@ -773,6 +822,124 @@ impl Scene {
         Some((def.lump[0], *assets.sprites.get(usize::try_from(def.lump[0]).ok()?)?))
     }
 
+    /// Leaves out models behind walls: working out their every vertex is most of what they cost.
+    fn hide_models(&mut self) {
+        let mut draws = std::mem::take(&mut self.actors.draws);
+        draws.retain(|d| d.bounds.is_none_or(|(at, reach, top)| self.in_view(at, reach, top)));
+        self.actors.draws = draws;
+    }
+
+    /// Can any of a few upright slices through a thing be seen past the walls in between?
+    fn in_view(&self, at: Vec3, reach: f32, top: f32) -> bool {
+        const SLICES: [f32; 11] = [0.0, -1.0, 1.0, -0.5, 0.5, -0.75, 0.75, -0.25, 0.25, -0.9, 0.9];
+        let (eye, to) = (self.eye.truncate(), at.truncate() - self.eye.truncate());
+        let gap = to.length();
+        if gap < reach + 24.0 {
+            return true;
+        }
+        let across = to.perp() / gap * reach;
+        // Walls count only up to its near side.
+        let near = (gap - reach) / gap;
+        let (bottom, top) = (at.z - 4.0 - self.eye.z, at.z + top + 2.0 - self.eye.z);
+        let (lowest, highest) = (bottom.min(bottom / near), top.max(top / near));
+        SLICES.iter().any(|s| {
+            let (low, high) = self.opening(eye, to + across * *s, near);
+            low < high && highest > low && lowest < high
+        })
+    }
+
+    /// The steepest slopes down and up, per length of `d`, at which one can see from `eye` along `d`.
+    fn opening(&self, eye: Vec2, d: Vec2, far: f32) -> (f32, f32) {
+        let d = Vec2::select(d.abs().cmplt(Vec2::splat(1e-4)), Vec2::splat(1e-4), d);
+        let size = vec2(self.grid_size[0] as f32, self.grid_size[1] as f32);
+        let (mut low, mut high) = (f32::MIN, f32::MAX);
+        let mut cell = ((eye - self.grid_origin) / CELL).floor();
+        let (step, delta) = (d.signum(), (CELL / d).abs());
+        let mut next = (self.grid_origin + (cell + step.max(Vec2::ZERO)) * CELL - eye) / d;
+        while cell.cmpge(Vec2::ZERO).all() && cell.cmplt(size).all() {
+            let c = (cell.y * size.x + cell.x) as usize * 8;
+            let (first, blocking) = (self.grid[c] as usize, (self.grid[c + 1] >> 16) as usize);
+            for w in &self.walls[first..first + blocking] {
+                let (a, b) = (Vec2::from(w.a) - eye, Vec2::from(w.b) - eye);
+                if (a.perp_dot(d) < 0.0) == (b.perp_dot(d) < 0.0) {
+                    continue;
+                }
+                let t = a.perp_dot(b - a) / d.perp_dot(b - a);
+                if t <= 0.0 || t >= far {
+                    continue;
+                }
+                if w.low >= w.high {
+                    return (0.0, 0.0);
+                }
+                low = low.max((w.low - self.eye.z) / t);
+                if w.flags & WALL_SKY == 0 {
+                    high = high.min((w.high - self.eye.z) / t);
+                }
+            }
+            if low >= high || next.min_element() > far {
+                break;
+            }
+            if next.x < next.y {
+                (cell.x, next.x) = (cell.x + step.x, next.x + delta.x);
+            } else {
+                (cell.y, next.y) = (cell.y + step.y, next.y + delta.y);
+            }
+        }
+        (low, high)
+    }
+
+    /// Sorts out which lines a ray has to care about while doors and lifts stand where they do now.
+    fn build_walls(&mut self) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Blocks,
+            /// Light passes, but what lies to either side looks different.
+            Divides,
+            /// Might as well not be there.
+            Idle,
+        }
+        let of = |side: i32| usize::try_from(side).ok().map(|s| (&self.sides[s], &self.sectors[self.sides[s].sector as usize]));
+        let walls: Vec<(Kind, GpuWall)> = self
+            .lines
+            .iter()
+            .map(|l| {
+                let sides = l.side.map(|s| u16::try_from(s).unwrap_or(u16::MAX));
+                let mut wall = GpuWall {
+                    a: l.a,
+                    b: l.b,
+                    low: f32::MAX,
+                    high: f32::MIN,
+                    sides: u32::from(sides[0]) | u32::from(sides[1]) << 16,
+                    flags: l.flags & 0xffff,
+                };
+                let (Some((s0, near)), Some((s1, far))) = (of(l.side[0]), of(l.side[1])) else { return (Kind::Blocks, wall) };
+                (wall.low, wall.high) = (near.floor.max(far.floor), near.ceil.min(far.ceil));
+                let grate = s0.mid != 0 || s1.mid != 0;
+                wall.flags |= if grate { WALL_GRATE } else { 0 };
+                wall.flags |= if near.sky & far.sky & 1 != 0 { WALL_SKY } else { 0 };
+                let level = near.floor == far.floor && near.ceil == far.ceil;
+                let same = near.floor_tex == far.floor_tex && near.ceil_tex == far.ceil_tex && near.light == far.light && near.sky == far.sky;
+                let kind = match (grate || !level, same) {
+                    (true, _) => Kind::Blocks,
+                    (false, false) => Kind::Divides,
+                    (false, true) => Kind::Idle,
+                };
+                (kind, wall)
+            })
+            .collect();
+        self.walls.clear();
+        for (c, lines) in self.line_cells.iter().enumerate() {
+            let first = self.walls.len() as u32;
+            let mut add = |kind| {
+                self.walls.extend(lines.iter().map(|&i| walls[i as usize]).filter(|w| w.0 == kind).map(|w| w.1));
+                self.walls.len() as u32 - first
+            };
+            let (blocking, all) = (add(Kind::Blocks), add(Kind::Divides));
+            self.grid[c * 8] = first;
+            self.grid[c * 8 + 1] = all | u32::from(self.sunny[c]) << 15 | blocking << 16;
+        }
+    }
+
     fn build_grid(&mut self) {
         let cells = self.line_cells.len();
         let (mut sprites, mut lights, mut marks) = (vec![Vec::new(); cells], vec![Vec::new(); cells], vec![Vec::new(); cells]);
@@ -795,7 +962,8 @@ impl Scene {
         self.marks_by_cell(&mut marks);
         self.grid.clear();
         self.grid.resize(cells * 8, 0);
-        for (kind, table) in [&self.line_cells, &sprites, &lights, &marks].into_iter().enumerate() {
+        self.build_walls();
+        for (kind, table) in (1..).zip([&sprites, &lights, &marks]) {
             for (c, items) in table.iter().enumerate() {
                 self.grid[c * 8 + kind * 2] = self.grid.len() as u32;
                 self.grid[c * 8 + kind * 2 + 1] = items.len() as u32;

@@ -41,7 +41,10 @@ const OWNER_VAULT = 0xfffffffau; // the same stuff overhead
 
 struct Sector { floor: f32, ceil: f32, light: f32, sky: u32, floor_tex: u32, ceil_tex: u32, p0: u32, p1: u32 }
 struct Side { offset: vec2f, top: u32, bottom: u32, mid: u32, sector: u32, p0: u32, p1: u32 }
-struct Line { a: vec2f, b: vec2f, side: vec2i, flags: u32, p0: u32 }
+// A line of the map with the opening one can look through, upside down where there is none.
+struct Wall { a: vec2f, b: vec2f, low: f32, high: f32, sides: u32, flags: u32 }
+const WALL_GRATE = 0x10000u; // something hangs in the opening
+const WALL_SKY = 0x20000u;   // open to the sky on both sides
 struct Sprite { pos: vec3f, tex: u32, prev: vec3f, flags: u32, rect: vec4f, flip: f32, light: f32, capsules: vec2u }
 struct Light { pos: vec3f, radius: f32, color: vec3f, owner: u32 }
 struct Particle { pos: vec3f, size: f32, color: vec4f, stretch: vec3f, look: f32 }
@@ -53,7 +56,7 @@ struct TexInfo { size: vec2f, metal: f32, liquid: f32, average: vec3f, scale: f3
 @group(0) @binding(0) var<uniform> F: Frame;
 @group(0) @binding(1) var<storage, read> sectors: array<Sector>;
 @group(0) @binding(2) var<storage, read> sides: array<Side>;
-@group(0) @binding(3) var<storage, read> lines: array<Line>;
+@group(0) @binding(3) var<storage, read> walls: array<Wall>; // cell after cell
 @group(0) @binding(4) var<storage, read> sprites: array<Sprite>;
 @group(0) @binding(5) var<storage, read> lights: array<Light>;
 @group(0) @binding(6) var<storage, read> grid: array<u32>;
@@ -111,6 +114,9 @@ struct Hit {
 
 // Which pixel of a 2x2 block the half-resolution bounce light looks at this frame.
 fn bounce_offset() -> vec2i { let i = F.index & 3u; return vec2i(vec2u(i & 1u, (i ^ (i >> 1u)) & 1u)); }
+
+// Reflections are traced for every other pixel, in a checkerboard that swaps from frame to frame.
+fn mirror_pixel(c: vec2i) -> vec2i { return vec2i(c.x * 2 + ((c.y + i32(F.index & 1u)) & 1), c.y); }
 
 // ---- random numbers: PCG hash, decorrelated per pixel and frame
 var<private> rng: u32;
@@ -296,11 +302,26 @@ fn sprite_hit(i: u32, o: vec3f, d: vec3f, best: f32, lod: f32, own: bool) -> Hit
   return h;
 }
 
+const PART_MIDDLE = 0u;
+const PART_UPPER = 1u;
+const PART_LOWER = 2u;
+const PART_GRATE = 3u;
+const PART_FLOOR = 4u;
+const PART_CEIL = 5u;
+const PART_SKY = 6u;
+
+// Texture coordinates of a point on a wall, `along` from its left end.
+fn wall_uv(part: u32, w: Wall, side: Side, ns: Sector, fs: Sector, along: f32, z: f32, size: vec2f) -> vec2f {
+  var top = wall_top(part, w.flags, ns, fs.floor, fs.ceil, size.y);
+  if (part == PART_GRATE) { top = select(w.high, w.low + size.y, (w.flags & 16u) != 0u); }
+  return vec2f(along + side.offset.x, top + side.offset.y - z) / size;
+}
+
 // Nearest surface. `use_sprites` also tests billboards; `skip` is one to ignore.
 fn trace(o: vec3f, d: vec3f, tmax: f32, use_sprites: bool, skip: u32, pixel: f32) -> Hit {
-  var hit: Hit;
-  hit.kind = HIT_NONE; hit.t = tmax; hit.sprite = NO_SPRITE;
   var best = tmax;        // distance of the blocking line crossing
+  var found = NO_SPRITE;  // that line, how it blocks, and whether it is met from its front
+  var part = 0u; var front = false;
   var sprite_best = tmax;
   var c = cell_of(o.xy);
   let safe = select(d.xy, vec2f(1e-7), abs(d.xy) < vec2f(1e-7));
@@ -311,75 +332,42 @@ fn trace(o: vec3f, d: vec3f, tmax: f32, use_sprites: bool, skip: u32, pixel: f32
   for (var guard = 0; guard < 400; guard++) {
     if (!cell_ok(c)) { break; }
     let base = cell_base(c);
-    let first = grid[base]; let last = first + grid[base + 1u];
+    let first = grid[base]; let last = first + (grid[base + 1u] & 0x7fffu);
     for (var k = first; k < last; k++) {
-      let li = grid[k];
-      let l = lines[li];
-      let a = l.a - o.xy; let b = l.b - o.xy;
+      let a = walls[k].a - o.xy; let b = walls[k].b - o.xy;
       // Same arithmetic for a shared vertex gives the same sign: no cracks at corners.
       if ((cross2(a, d.xy) < 0.0) == (cross2(b, d.xy) < 0.0)) { continue; }
       let e = b - a;
       let den = cross2(d.xy, e);
       let t = cross2(a, e) / den;
       if (t <= 0.0 || t >= best) { continue; }
-      let front = den < 0.0;
-      let near_i = select(l.side.y, l.side.x, front);
-      if (near_i < 0) { continue; }
-      let far_i = select(l.side.x, l.side.y, front);
-      let side = sides[near_i];
-      let ns = sectors[side.sector];
       let z = o.z + t * d.z;
-      if (z < ns.floor) {
-        best = t;
-        hit.t = max((ns.floor - o.z) / d.z, 0.0);
-        hit.kind = select(HIT_FLOOR, HIT_SKY, (ns.sky & 2u) != 0u);
-        hit.tex = ns.floor_tex; hit.sector = side.sector;
-        hit.normal = vec3f(0.0, 0.0, 1.0); hit.tangent = vec3f(1.0, 0.0, 0.0);
-        continue;
+      let w = walls[k];
+      if (z >= w.low && z <= w.high && (w.flags & WALL_GRATE) == 0u) { continue; }
+      let ahead = den < 0.0;
+      let near_i = select(w.sides >> 16u, w.sides & 0xffffu, ahead);
+      if (near_i == 0xffffu) { continue; }
+      let far_i = select(w.sides & 0xffffu, w.sides >> 16u, ahead);
+      let sector = sides[near_i].sector;
+      let floor = sectors[sector].floor; let ceil = sectors[sector].ceil;
+      var how = PART_MIDDLE;
+      if (z < floor) { how = PART_FLOOR; }
+      else if (z > ceil) { how = PART_CEIL; }
+      else if (far_i != 0xffffu) {
+        if (z < w.low) { how = PART_LOWER; }
+        else if (z > w.high) { how = select(PART_UPPER, PART_SKY, (w.flags & WALL_SKY) != 0u); }
+        else {
+          let side = sides[near_i];
+          if (side.mid == 0u) { continue; }
+          let size = tex_info[side.mid].size;
+          let uv = wall_uv(PART_GRATE, w, side, sectors[sector], sectors[sector], distance(o.xy + t * d.xy, select(w.b, w.a, ahead)), z, size);
+          if (uv.y < 0.0 || uv.y >= 1.0) { continue; }
+          let lod = max(log2(max(t * pixel * tex_info[side.mid].scale, 1.0)), 0.0);
+          if (textureSampleLevel(color_tex[side.mid], wrap_sampler, uv, min(lod, 3.0)).a < 0.5) { continue; }
+          how = PART_GRATE;
+        }
       }
-      if (z > ns.ceil) {
-        best = t;
-        hit.t = max((ns.ceil - o.z) / d.z, 0.0);
-        hit.kind = select(HIT_CEIL, HIT_SKY, (ns.sky & 1u) != 0u);
-        hit.tex = ns.ceil_tex; hit.sector = side.sector;
-        hit.normal = vec3f(0.0, 0.0, -1.0); hit.tangent = vec3f(1.0, 0.0, 0.0);
-        continue;
-      }
-      var tex = side.mid; var part = 0u; var fallback = 0u;
-      var ff = 0.0; var fc = 0.0;
-      if (far_i >= 0) {
-        let fs = sectors[sides[far_i].sector];
-        ff = fs.floor; fc = fs.ceil;
-        if (z < ff) { part = 2u; tex = side.bottom; fallback = fs.floor_tex; }
-        else if (z > fc) {
-          if ((ns.sky & fs.sky & 1u) != 0u) {
-            best = t; hit.t = t; hit.kind = HIT_SKY; hit.sector = side.sector;
-            continue;
-          }
-          part = 1u; tex = side.top; fallback = fs.ceil_tex;
-        } else if (tex == 0u) { continue; }
-        else { part = 3u; }
-      }
-      let el = length(e);
-      let p = o.xy + t * d.xy;
-      let along = select(distance(p, l.b), distance(p, l.a), front);
-      if (tex == 0u) { tex = fallback; }
-      let size = tex_info[tex].size;
-      var top = wall_top(part, l.flags, ns, ff, fc, size.y);
-      if (part == 3u) {
-        top = select(min(ns.ceil, fc), max(ns.floor, ff) + size.y, (l.flags & 16u) != 0u);
-      }
-      let uv = vec2f(along + side.offset.x, top + side.offset.y - z) / size;
-      if (part == 3u) {
-        if (uv.y < 0.0 || uv.y >= 1.0) { continue; }
-        let lod = max(log2(max(t * pixel * tex_info[tex].scale, 1.0)), 0.0);
-        if (textureSampleLevel(color_tex[tex], wrap_sampler, uv, min(lod, 3.0)).a < 0.5) { continue; }
-      }
-      let ed = e / el;
-      let n = select(vec2f(-ed.y, ed.x), vec2f(ed.y, -ed.x), front);
-      best = t; hit.t = t; hit.kind = HIT_WALL; hit.solid = part != 3u; hit.tex = tex; hit.uv = uv; hit.sector = side.sector;
-      hit.normal = vec3f(n, 0.0);
-      hit.tangent = vec3f(select(-ed, ed, front), 0.0);
+      best = t; found = k; part = how; front = ahead;
     }
     if (use_sprites) {
       let sf = grid[base + 2u]; let sl = sf + grid[base + 3u];
@@ -397,14 +385,42 @@ fn trace(o: vec3f, d: vec3f, tmax: f32, use_sprites: bool, skip: u32, pixel: f32
     if (exit > min(best, sprite_best) || exit > tmax) { break; }
     if (next.x < next.y) { c.x += step.x; next.x += delta.x; } else { c.y += step.y; next.y += delta.y; }
   }
+
+  // Only now work out what the surface looks like there.
+  var hit: Hit;
+  hit.kind = HIT_NONE; hit.t = tmax; hit.sprite = NO_SPRITE;
+  if (found != NO_SPRITE) {
+    let w = walls[found];
+    let side = sides[select(w.sides >> 16u, w.sides & 0xffffu, front)];
+    let ns = sectors[side.sector];
+    hit.sector = side.sector; hit.t = best;
+    if (part == PART_SKY) { hit.kind = HIT_SKY; }
+    else if (part >= PART_FLOOR) {
+      let up = part == PART_FLOOR;
+      hit.t = max((select(ns.ceil, ns.floor, up) - o.z) / d.z, 0.0);
+      hit.kind = select(select(HIT_CEIL, HIT_FLOOR, up), HIT_SKY, (ns.sky & select(1u, 2u, up)) != 0u);
+      hit.tex = select(ns.ceil_tex, ns.floor_tex, up);
+      hit.normal = vec3f(0.0, 0.0, select(-1.0, 1.0, up)); hit.tangent = vec3f(1.0, 0.0, 0.0);
+      let p = o.xy + hit.t * d.xy;
+      hit.solid = hit.kind != HIT_SKY;
+      hit.uv = vec2f(p.x, -p.y) / 64.0;
+    } else {
+      var fs = ns;
+      if (part != PART_MIDDLE) { fs = sectors[sides[select(w.sides & 0xffffu, w.sides >> 16u, front)].sector]; }
+      var tex = side.mid;
+      if (part == PART_LOWER) { tex = select(side.bottom, fs.floor_tex, side.bottom == 0u); }
+      if (part == PART_UPPER) { tex = select(side.top, fs.ceil_tex, side.top == 0u); }
+      hit.kind = HIT_WALL; hit.solid = part != PART_GRATE; hit.tex = tex;
+      hit.uv = wall_uv(part, w, side, ns, fs, distance(o.xy + best * d.xy, select(w.b, w.a, front)), o.z + best * d.z, tex_info[tex].size);
+      let ed = normalize(w.b - w.a) * select(-1.0, 1.0, front);
+      hit.normal = vec3f(ed.y, -ed.x, 0.0);
+      hit.tangent = vec3f(ed, 0.0);
+    }
+  }
   if (sprite_best < hit.t && use_sprites) {
     let sector = hit.sector;
     hit = sprite_found;
     hit.sector = sector;
-  } else if (hit.kind == HIT_FLOOR || hit.kind == HIT_CEIL) {
-    let p = o.xy + hit.t * d.xy;
-    hit.solid = true;
-    hit.uv = vec2f(p.x, -p.y) / 64.0;
   }
   return hit;
 }
@@ -425,27 +441,23 @@ fn occluded(o: vec3f, target_pos: vec3f, skip_a: u32, skip_b: u32) -> bool {
   for (var guard = 0; guard < 48; guard++) {
     if (!cell_ok(c)) { return false; }
     let base = cell_base(c);
-    let first = grid[base]; let last = first + grid[base + 1u];
+    let first = grid[base]; let last = first + (grid[base + 1u] >> 16u);
     for (var k = first; k < last; k++) {
-      let l = lines[grid[k]];
-      let a = l.a - o.xy; let b = l.b - o.xy;
+      let a = walls[k].a - o.xy; let b = walls[k].b - o.xy;
       if ((cross2(a, d.xy) < 0.0) == (cross2(b, d.xy) < 0.0)) { continue; }
       let e = b - a;
       let den = cross2(d.xy, e);
       let t = cross2(a, e) / den;
       if (t <= 0.0 || t >= 1.0) { continue; }
-      if (l.side.y < 0) { return true; }
-      let s0 = sectors[sides[l.side.x].sector]; let s1 = sectors[sides[l.side.y].sector];
+      let w = walls[k];
       let z = o.z + t * d.z;
-      if (z < max(s0.floor, s1.floor)) { return true; }
-      if (z > min(s0.ceil, s1.ceil) && (s0.sky & s1.sky & 1u) == 0u) { return true; }
-      let side = sides[select(l.side.y, l.side.x, den < 0.0)];
-      if (side.mid != 0u) { // grates throw patterned shadows
+      if (z < w.low || (z > w.high && (w.flags & WALL_SKY) == 0u)) { return true; }
+      if ((w.flags & WALL_GRATE) != 0u) { // grates throw patterned shadows
+        let side = sides[select(w.sides >> 16u, w.sides & 0xffffu, den < 0.0)];
+        if (side.mid == 0u) { continue; }
         let size = tex_info[side.mid].size;
-        let top = select(min(s0.ceil, s1.ceil), max(s0.floor, s1.floor) + size.y, (l.flags & 16u) != 0u);
-        let p = o.xy + t * d.xy;
-        let along = select(distance(p, l.b), distance(p, l.a), den < 0.0);
-        let uv = vec2f(along + side.offset.x, top + side.offset.y - z) / size;
+        let top = select(w.high, w.low + size.y, (w.flags & 16u) != 0u);
+        let uv = vec2f(distance(o.xy + t * d.xy, select(w.b, w.a, den < 0.0)) + side.offset.x, top + side.offset.y - z) / size;
         if (uv.y >= 0.0 && uv.y < 1.0 && textureSampleLevel(color_tex[side.mid], wrap_sampler, uv, 1.0).a > 0.5) { return true; }
       }
     }
@@ -497,6 +509,11 @@ fn arriving(l: Light, to: vec3f, d2: f32) -> f32 {
   return attenuate(l, d2) * down;
 }
 
+// Most rooms have no opening to the sky anywhere near; src/scene.rs marks the cells that might.
+fn sun_near(p: vec3f) -> bool {
+  let c = cell_of(p.xy);
+  return cell_ok(c) && (grid[cell_base(c) + 1u] & 0x8000u) != 0u;
+}
 fn sun_visible(p: vec3f, skip: u32) -> bool {
   let d = normalize(F.sun_dir + (vec3f(rand(), rand(), rand()) - 0.5) * 0.035);
   return trace(p, d, 20000.0, true, skip, 0.0).kind == HIT_SKY;
@@ -525,25 +542,33 @@ fn radiance(h: Hit, o: vec3f, d: vec3f, lod: f32, with_lights: bool) -> vec3f {
   var light = vec3f(sector_light(h.sector));
   if (with_lights) {
     let p = o + d * h.t + h.normal * 0.5;
+    // One source stands in for all of them, picked in proportion to what it would add here.
+    var total = 0.0; var pick = NO_SPRITE; var add = vec3f(0.0); var u = rand();
+    let sun = dot(h.normal, F.sun_dir);
+    if ((sectors[h.sector].sky & 1u) != 0u && sun > 0.0) {
+      let e = F.sun_color * sun;
+      total = luma(e); add = e / max(total, 1e-6);
+    }
     let c = cell_of(p.xy);
     if (cell_ok(c)) {
       let base = cell_base(c);
-      // One lamp stands in for all of them, picked in proportion to what it would add here.
       let first = grid[base + 4u]; let last = first + min(grid[base + 5u], 24u);
-      var total = 0.0; var pick = 0u; var add = vec3f(0.0);
       for (var k = first; k < last; k++) {
         let l = lights[grid[k]];
-        let to = l.pos - p; let d2 = max(dot(to, to), 1.0);
-        if (d2 > l.radius * l.radius) { continue; }
-        let e = l.color * max(dot(to, h.normal) * inverseSqrt(d2), 0.0) * arriving(l, to, d2);
+        let to = l.pos - p; let d2 = max(dot(to, to), 1.0); let nl = dot(to, h.normal);
+        if (d2 > l.radius * l.radius || nl <= 0.0) { continue; }
+        let e = l.color * (nl * inverseSqrt(d2)) * arriving(l, to, d2);
         let w = luma(e);
         total += w;
-        if (rand() * total < w) { pick = grid[k]; add = e / max(w, 1e-6); }
+        let share = w / max(total, 1e-12);
+        if (u < share) { pick = grid[k]; add = e / max(w, 1e-6); u /= share; } else { u = (u - share) / (1.0 - share); }
       }
-      if (total > 0.004 && !occluded(p, lights[pick].pos, lights[pick].owner, h.sprite)) { light += add * total; }
     }
-    if ((sectors[h.sector].sky & 1u) != 0u && dot(h.normal, F.sun_dir) > 0.0 && sun_visible(p, h.sprite)) {
-      light += F.sun_color * dot(h.normal, F.sun_dir);
+    if (total > 0.004) {
+      var clear = false;
+      if (pick == NO_SPRITE) { clear = sun_visible(p, h.sprite); }
+      else { clear = !occluded(p, lights[pick].pos, lights[pick].owner, h.sprite); }
+      if (clear) { light += add * total; }
     }
   }
   if (!model && is_plasma(h)) { // soft rays only ask how bright the pool is overall
@@ -590,7 +615,8 @@ fn skin(first: u32, joints: vec4u, weights: vec4f) -> mat3x4f {
   let inst = instances[i];
   let m = skin(inst.bones, joints, weights);
   let p = vec4f(pos, 1.0) * m;
-  let old = vec4f(pos, 1.0) * skin(inst.prev, joints, weights);
+  var old = p;
+  if (inst.prev != inst.bones) { old = vec4f(pos, 1.0) * skin(inst.prev, joints, weights); }
   let clip = F.view_proj * vec4f(p, 1.0);
   var o: ModelV;
   o.pos = vec4f(clip.xy + F.jitter * clip.w, clip.zw);

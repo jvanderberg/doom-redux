@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::actors::Draw;
 use crate::assets::{Assets, Material, TexInfo, Texels, mips};
 use crate::models::VERTEX_SIZE;
-use crate::scene::Scene;
+use crate::scene::{SPR_FUZZ, SPR_MODEL, Scene};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -124,7 +124,7 @@ struct Pass {
 
 /// Entry points that sample the material arrays. Binding well over a thousand textures costs
 /// about 0.3 ms per pass, so no other pass does it.
-const TEXTURED: [&str; 6] = ["world", "sprite_fs", "fs", "fog", "fuzz_fs", "bounce"];
+const TEXTURED: [&str; 7] = ["world", "sprite_fs", "fs", "fog", "fuzz_fs", "bounce", "mirror"];
 
 type Timings = Vec<(&'static str, f32)>;
 
@@ -149,6 +149,7 @@ pub struct Gpu {
     sprites: Pass,
     solids: Pass,
     bounce: Pass,
+    mirror: Pass,
     light: Pass,
     temporal: Pass,
     atrous: Pass,
@@ -213,8 +214,8 @@ impl Targets {
             out,
             gbuffer: GBUFFER.iter().map(|f| make(*f)).collect(),
             depth: make(DEPTH),
-            // Bounce light is traced at half resolution.
-            raw: vec![make(HDR), view(&target(device, size.map(|s| s / 2), HDR)), make(HDR)],
+            // Bounce light is traced at half resolution, reflections at half the width.
+            raw: vec![make(HDR), view(&target(device, size.map(|s| s / 2), HDR)), view(&target(device, [size[0].div_ceil(2), size[1]], HDR))],
             geo: [make(HDR), make(HDR)],
             lit: make(HDR),
             history: [trio(), trio()],
@@ -360,7 +361,10 @@ fn upload_materials(gpu: &(wgpu::Device, wgpu::Queue), layout: &wgpu::BindGroupL
 /// Compiles WGSL, turning diagnostics into a readable error with the offending line.
 fn compile(device: &wgpu::Device, name: &str, source: &str) -> Result<wgpu::ShaderModule> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let desc = wgpu::ShaderModuleDescriptor { label: Some(name), source: wgpu::ShaderSource::Wgsl(source.into()) };
+    // SAFETY: the shaders are our own. Every index comes from a count or an offset in the same scene,
+    // and every loop has a fixed limit.
+    let module = unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) };
     let Some(error) = pollster::block_on(scope.pop()) else { return Ok(module) };
     let info = pollster::block_on(module.get_compilation_info());
     let notes: Vec<String> = info
@@ -497,7 +501,7 @@ impl Gpu {
         let passes = (
             pass(&gbuffer, "fullscreen", "world", "", &GBUFFER, None, Some((true, wgpu::CompareFunction::Always))),
             pass(&gbuffer, "sprite_vs", "sprite_fs", "", &GBUFFER, None, Some((true, greater))),
-            full(&light, "fs", "ffud", &[HDR; 4]),
+            full(&light, "fs", "ffud", &[HDR; 3]),
             full(&denoise, "temporal", "ffffffffff", &[HDR; 3]),
             full(&denoise, "atrous", "ffffffffff", &[HDR; 3]),
             full(&denoise, "atrous_ambient", "ffffffffff", &[HDR]),
@@ -514,6 +518,7 @@ impl Gpu {
             full(&composite, "fog_blend", "fffudffffff", &[HDR]),
         );
         let bounce = full(&light, "bounce", "ffud", &[HDR]);
+        let mirror = full(&light, "mirror", "ffud", &[HDR]);
         let solids = pass(&gbuffer, "model_vs", "model_fs", "", &GBUFFER, None, Some((true, greater)));
         let mesh = |contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("meshes"), contents, usage });
         let meshes = [mesh(&assets.models.vertices, wgpu::BufferUsages::VERTEX), mesh(cast_slice(&assets.models.indices), wgpu::BufferUsages::INDEX)];
@@ -540,6 +545,7 @@ impl Gpu {
             sprites: passes.1,
             solids,
             bounce,
+            mirror,
             light: passes.2,
             temporal: passes.3,
             atrous: passes.4,
@@ -595,13 +601,42 @@ impl Gpu {
         }
     }
 
+    /// Everything solid, nearest surface per pixel: the traced level, then billboards and models over it.
+    fn draw_geometry(&self, encoder: &mut wgpu::CommandEncoder, scene: &Scene, scene_group: &wgpu::BindGroup, materials: &wgpu::BindGroup) {
+        let t = &self.targets;
+        let attachments: Vec<_> = t.gbuffer.iter().map(|v| Some(fresh(v))).collect();
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..wgpu::RenderPassDescriptor::default()
+        });
+        rp.set_bind_group(0, scene_group, &[]);
+        rp.set_bind_group(1, materials, &[]);
+        rp.set_bind_group(3, &self.steps[0], &[]);
+        for pass in [&self.world, &self.sprites, &self.solids] {
+            rp.set_pipeline(&pass.pipeline);
+            rp.set_bind_group(2, &self.inputs(pass, &[]), &[]);
+            match pass.name {
+                "world" => rp.draw(0..3, 0..1),
+                "sprite_fs" => rp.draw(0..4, 0..scene.sprites.len() as u32),
+                _ => self.draw_models(&mut rp, &scene.actors.draws),
+            }
+        }
+        drop(rp);
+        self.profile_pass(encoder, "geometry");
+    }
+
     /// Renders one frame into `surface` (or only into the internal output when `None`).
     pub fn render(&mut self, frame: &FrameUniform, scene: &Scene, options: Options, surface: Option<&wgpu::TextureView>) {
         self.gpu.1.write_buffer(&self.uniform, 0, bytes_of(frame));
         if options.world {
             self.storages[0].upload(&self.gpu, &scene.sectors);
             self.storages[1].upload(&self.gpu, &scene.sides);
-            self.storages[2].upload(&self.gpu, &scene.lines);
+            self.storages[2].upload(&self.gpu, &scene.walls);
             self.storages[3].upload(&self.gpu, &scene.sprites);
             self.storages[4].upload(&self.gpu, &scene.lights);
             self.storages[5].upload(&self.gpu, &scene.grid);
@@ -631,73 +666,40 @@ impl Gpu {
         let t = &self.targets;
         let (cur, old) = (self.frame & 1, (self.frame & 1) ^ 1);
         let mut encoder = self.gpu.0.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let mut draw =
-            |pass: &Pass, inputs: &wgpu::BindGroup, step: usize, targets: &[&wgpu::TextureView], load: bool, depth: Option<bool>, count: u32| {
-                let attachments: Vec<_> = targets
-                    .iter()
-                    .map(|v| {
-                        let load = if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) };
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: v,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                        })
-                    })
-                    .collect();
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: depth.map(|clear| wgpu::RenderPassDepthStencilAttachment {
-                        view: &t.depth,
-                        depth_ops: Some(wgpu::Operations {
-                            load: if clear { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..wgpu::RenderPassDescriptor::default()
-                });
-                rp.set_pipeline(&pass.pipeline);
-                rp.set_bind_group(0, &scene_group, &[]);
-                if pass.textured {
-                    rp.set_bind_group(1, materials, &[]);
-                }
-                rp.set_bind_group(2, inputs, &[]);
-                rp.set_bind_group(3, &self.steps[step], &[]);
-                if std::ptr::eq(pass, &self.solids) {
-                    self.draw_models(&mut rp, &scene.actors.draws);
-                } else if count == 0 {
-                    rp.draw(0..3, 0..1)
-                } else {
-                    rp.draw(0..4, 0..count)
-                }
-                drop(rp);
-                self.profile_pass(&mut encoder, pass.name);
-            };
+        if options.world {
+            self.draw_geometry(&mut encoder, scene, &scene_group, materials);
+        }
+        let mut draw = |pass: &Pass, inputs: &wgpu::BindGroup, step: usize, targets: &[&wgpu::TextureView]| {
+            let attachments: Vec<_> = targets.iter().map(|v| Some(fresh(v))).collect();
+            let mut rp =
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, ..wgpu::RenderPassDescriptor::default() });
+            rp.set_pipeline(&pass.pipeline);
+            rp.set_bind_group(0, &scene_group, &[]);
+            if pass.textured {
+                rp.set_bind_group(1, materials, &[]);
+            }
+            rp.set_bind_group(2, inputs, &[]);
+            rp.set_bind_group(3, &self.steps[step], &[]);
+            rp.draw(0..3, 0..1);
+            drop(rp);
+            self.profile_pass(&mut encoder, pass.name);
+        };
         let g = &t.gbuffer;
         let (scene_view, copy_view) = (view(&t.scene), view(&t.scene_copy));
         if options.world {
-            let gv: Vec<_> = g.iter().collect();
-            draw(&self.world, &self.inputs(&self.world, &[]), 0, &gv, false, Some(true), 0);
-            let count = scene.sprites.len() as u32;
-            if count > 0 {
-                draw(&self.sprites, &self.inputs(&self.sprites, &[]), 0, &gv, true, Some(false), count);
-            }
-            if !scene.actors.draws.is_empty() {
-                draw(&self.solids, &self.inputs(&self.solids, &[]), 0, &gv, true, Some(false), 0);
-            }
             let inputs = self.inputs(&self.light, &[&g[0], &g[1], &g[4], &t.depth]);
-            draw(&self.light, &inputs, 0, &[&t.raw[0], &t.raw[2], &t.geo[cur], &t.lit], false, None, 0);
+            draw(&self.light, &inputs, 0, &[&t.raw[0], &t.geo[cur], &t.lit]);
             let inputs = self.inputs(&self.bounce, &[&g[0], &g[1], &g[4], &t.depth]);
-            draw(&self.bounce, &inputs, 0, &[&t.raw[1]], false, None, 0);
+            draw(&self.bounce, &inputs, 0, &[&t.raw[1]]);
+            let inputs = self.inputs(&self.mirror, &[&g[0], &g[1], &g[4], &t.depth]);
+            draw(&self.mirror, &inputs, 0, &[&t.raw[2]]);
 
             let h = &t.history;
             let inputs = self.inputs(
                 &self.temporal,
                 &[&t.raw[0], &t.raw[1], &t.raw[2], &t.geo[cur], &h[old][0], &h[old][1], &h[old][2], &t.geo[old], &g[3], &g[1]],
             );
-            draw(&self.temporal, &inputs, 0, &h[cur].iter().collect::<Vec<_>>(), false, None, 0);
+            draw(&self.temporal, &inputs, 0, &h[cur].iter().collect::<Vec<_>>());
             for i in 0..ATROUS_PASSES {
                 let src = if i == 0 { &h[cur] } else { &t.filtered[(i - 1) & 1] };
                 // Bindings 4-7 are unused by this entry point; history of the other frame fills them.
@@ -706,15 +708,15 @@ impl Gpu {
                     self.inputs(pass, &[&src[0], &src[1], &src[2], &t.geo[cur], &h[old][0], &h[old][1], &h[old][2], &t.geo[old], &g[3], &g[1]]);
                 let dst = &t.filtered[i & 1];
                 let all: Vec<_> = dst.iter().collect();
-                draw(pass, &inputs, i, if i < ATROUS_FULL { &all } else { &all[1..2] }, false, None, 0);
+                draw(pass, &inputs, i, if i < ATROUS_FULL { &all } else { &all[1..2] });
             }
             let f = &t.filtered[(ATROUS_PASSES - 1) & 1];
             let views = |fog, scene| [&g[0], &g[1], &g[2], &g[4], &t.depth, &f[0], &f[1], &f[2], fog, scene, &t.lit];
-            draw(&self.fog, &self.inputs(&self.fog, &views(&copy_view, &copy_view)), 0, &[&t.fog], false, None, 0);
+            draw(&self.fog, &self.inputs(&self.fog, &views(&copy_view, &copy_view)), 0, &[&t.fog]);
             let mut blend = views(&t.fog, &copy_view);
             (blend[5], blend[6]) = (&g[3], &t.fog_history[old]);
-            draw(&self.fog_blend, &self.inputs(&self.fog_blend, &blend), 0, &[&t.fog_history[cur]], false, None, 0);
-            draw(&self.shade, &self.inputs(&self.shade, &views(&t.fog_history[cur], &copy_view)), 0, &[&scene_view], false, None, 0);
+            draw(&self.fog_blend, &self.inputs(&self.fog_blend, &blend), 0, &[&t.fog_history[cur]]);
+            draw(&self.shade, &self.inputs(&self.shade, &views(&t.fog_history[cur], &copy_view)), 0, &[&scene_view]);
         }
         drop(draw);
         self.finish_frame(encoder, scene, options, &scene_group, [&scene_view, &copy_view], surface);
@@ -736,29 +738,56 @@ impl Gpu {
         let (cur, old) = (self.frame & 1, (self.frame & 1) ^ 1);
         let materials = &self.materials[usize::from(options.enhanced_textures)];
         let veiled = options.world && !scene.actors.veils.is_empty();
-        let fuzzy = options.world && scene.sprites.iter().any(|s| s.flags & crate::scene::SPR_FUZZ != 0);
+        let fuzzy = options.world && scene.sprites.iter().any(|s| s.flags & (SPR_FUZZ | SPR_MODEL) == SPR_FUZZ);
         if fuzzy || veiled {
             encoder.copy_texture_to_texture(t.scene.as_image_copy(), t.scene_copy.as_image_copy(), t.scene.size());
         }
-        let mut draw = |pass: &Pass, inputs: &wgpu::BindGroup, target: &wgpu::TextureView, load: bool, depth: bool, count: u32| {
+        if fuzzy || veiled || (options.world && !scene.particles.is_empty()) {
+            // The first two sample only the scene copy. Binding 4 is the depth buffer elsewhere in this
+            // module, but here it is the attachment being tested, so a stand-in fills it.
+            let f = &t.filtered[0];
+            let behind = [&g[0], &g[1], &g[2], &g[4], &t.raw[0], &f[0], &f[1], &f[2], &t.fog, copy_view, &t.lit];
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) },
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ..fresh(scene_view)
                 })],
-                depth_stencil_attachment: depth.then_some(wgpu::RenderPassDepthStencilAttachment {
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 ..wgpu::RenderPassDescriptor::default()
             });
+            rp.set_bind_group(0, scene_group, &[]);
+            rp.set_bind_group(1, materials, &[]);
+            rp.set_bind_group(3, &self.steps[0], &[]);
+            if veiled {
+                rp.set_pipeline(&self.veil.pipeline);
+                rp.set_bind_group(2, &self.inputs(&self.veil, &behind), &[]);
+                self.draw_models(&mut rp, &scene.actors.veils);
+            }
+            if fuzzy {
+                rp.set_pipeline(&self.fuzz.pipeline);
+                rp.set_bind_group(2, &self.inputs(&self.fuzz, &behind), &[]);
+                rp.draw(0..4, 0..scene.sprites.len() as u32);
+            }
+            rp.set_pipeline(&self.particles.pipeline);
+            rp.set_bind_group(2, &self.inputs(&self.particles, &[]), &[]);
+            rp.draw(0..4, 0..scene.particles.len() as u32);
+            drop(rp);
+            self.profile_pass(&mut encoder, "forward");
+        }
+        let mut draw = |pass: &Pass, inputs: &wgpu::BindGroup, target: &wgpu::TextureView, load: bool| {
+            let attachment = wgpu::RenderPassColorAttachment {
+                ops: wgpu::Operations {
+                    load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) },
+                    store: wgpu::StoreOp::Store,
+                },
+                ..fresh(target)
+            };
+            let mut rp = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(attachment)], ..wgpu::RenderPassDescriptor::default() });
             rp.set_pipeline(&pass.pipeline);
             rp.set_bind_group(0, scene_group, &[]);
             if pass.textured {
@@ -766,47 +795,28 @@ impl Gpu {
             }
             rp.set_bind_group(2, inputs, &[]);
             rp.set_bind_group(3, &self.steps[0], &[]);
-            if std::ptr::eq(pass, &self.veil) {
-                self.draw_models(&mut rp, &scene.actors.veils);
-            } else if count == 0 {
-                rp.draw(0..3, 0..1)
-            } else {
-                rp.draw(0..4, 0..count)
-            }
+            rp.draw(0..3, 0..1);
             drop(rp);
             self.profile_pass(&mut encoder, pass.name);
         };
         if options.world {
-            // These sample only the scene copy. Binding 4 is the depth buffer elsewhere in this
-            // module, but here it is the attachment being tested, so a stand-in fills it.
-            let f = &t.filtered[0];
-            let behind = [&g[0], &g[1], &g[2], &g[4], &t.raw[0], &f[0], &f[1], &f[2], &t.fog, copy_view, &t.lit];
-            if veiled {
-                draw(&self.veil, &self.inputs(&self.veil, &behind), scene_view, true, true, 0);
-            }
-            if fuzzy {
-                draw(&self.fuzz, &self.inputs(&self.fuzz, &behind), scene_view, true, true, scene.sprites.len() as u32);
-            }
-            if !scene.particles.is_empty() {
-                draw(&self.particles, &self.inputs(&self.particles, &[]), scene_view, true, true, scene.particles.len() as u32);
-            }
             let overlay = view(&self.overlay);
             let inputs = self.inputs(&self.resolve, &[scene_view, &t.resolved[old], &g[3], &t.depth, &overlay]);
-            draw(&self.resolve, &inputs, &t.resolved[cur], false, false, 0);
+            draw(&self.resolve, &inputs, &t.resolved[cur], false);
             for i in 0..BLOOM_LEVELS {
                 let src = if i == 0 { &t.resolved[cur] } else { &t.bloom[i - 1] };
-                draw(&self.bloom_down, &self.inputs(&self.bloom_down, &[src]), &t.bloom[i], false, false, 0);
+                draw(&self.bloom_down, &self.inputs(&self.bloom_down, &[src]), &t.bloom[i], false);
             }
             for i in (1..BLOOM_LEVELS).rev() {
-                draw(&self.bloom_up, &self.inputs(&self.bloom_up, &[&t.bloom[i]]), &t.bloom[i - 1], true, false, 0);
+                draw(&self.bloom_up, &self.inputs(&self.bloom_up, &[&t.bloom[i]]), &t.bloom[i - 1], true);
             }
         }
         let overlay = view(&self.overlay);
         let outputs = [view(&t.output[self.output_index]), view(&t.output[self.output_index ^ 1])];
         let inputs = self.inputs(&self.finish, &[&t.resolved[cur], &t.bloom[0], &self.hud_art, &t.depth, &overlay]);
-        draw(&self.finish, &inputs, &outputs[0], false, false, 0);
+        draw(&self.finish, &inputs, &outputs[0], false);
         if let Some(surface) = surface {
-            draw(&self.present, &self.inputs(&self.present, &[&outputs[0], &outputs[1]]), surface, false, false, 0);
+            draw(&self.present, &self.inputs(&self.present, &[&outputs[0], &outputs[1]]), surface, false);
         }
         drop(draw);
         self.gpu.1.submit([encoder.finish()]);
@@ -867,6 +877,16 @@ impl Gpu {
     pub fn wait(&self) -> Result<()> {
         self.gpu.0.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(())
+    }
+}
+
+/// A colour target whose old contents do not matter.
+fn fresh(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
     }
 }
 
